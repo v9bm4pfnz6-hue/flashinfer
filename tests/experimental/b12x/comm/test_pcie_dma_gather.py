@@ -4,7 +4,8 @@ The runtime's own stream program runs for nine simulated ranks under random inte
 streams, with the semantics of test_pcie_dma_tree's emulator (stream order, events, flags, copies into
 the destination's scratch). The checks are the ones a GPU run cannot show directly: no interleaving
 stalls, no slot is forwarded before it arrived, and a second gather does not disturb a rank that is
-still reading the first.
+still reading the first. A channel with a ring stream issues its flag waits and the release handshake
+there instead of on the caller's stream; both forms run.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ _spec.loader.exec_module(emulator)
 WORLD = 9
 
 
-def _ranks(monkeypatch, capacity):
+def _ranks(monkeypatch, capacity, ring_stream=False):
     from b12x.comm.pcie import pcie_dma
 
     space = emulator._Space()
@@ -33,7 +34,8 @@ def _ranks(monkeypatch, capacity):
     machines, runtimes = [], []
     for rank in range(WORLD):
         machine = emulator._Machine(space)
-        machine.streams = {name: emulator._Stream(machine, name) for name in ("copy", "flag")}
+        machine.streams = {name: emulator._Stream(machine, name)
+                           for name in ("copy", "flag") + (("ring",) if ring_stream else ())}
         runtime = pcie_dma.PCIeDmaAllReduce.__new__(pcie_dma.PCIeDmaAllReduce)
         runtime.world_size, runtime.rank, runtime.device = WORLD, rank, "fake"
         runtime._tree, runtime._closed, runtime.shard_capacity = None, False, capacity
@@ -42,6 +44,8 @@ def _ranks(monkeypatch, capacity):
         runtime._send_counters = emulator._FakeTensor(space, pcie_dma.FLAG_SLOTS * 4, torch.int32)
         runtime._wait_counters = emulator._FakeTensor(space, pcie_dma.FLAG_SLOTS * 4, torch.int32)
         runtime._copy_stream, runtime._flag_stream = machine.streams["copy"], machine.streams["flag"]
+        if ring_stream:
+            runtime._ring_stream = machine.streams["ring"]
         runtime._piece_events = [emulator._Event(machine) for _ in range(pcie_dma.MAX_PIECES)]
         runtime._copied_events = [emulator._Event(machine)
                                   for _ in range(2 * (WORLD - 1) * pcie_dma.MAX_PIECES)]
@@ -58,11 +62,12 @@ def _issue(monkeypatch, pcie_dma, machine, body):
     body()
 
 
+@pytest.mark.parametrize("ring_stream", [False, True])
 @pytest.mark.parametrize("pieces", [1, 2, 4])
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
-def test_ring_gather_fills_every_slot_of_every_rank_in_consecutive_gathers(monkeypatch, pieces, seed):
+def test_ring_gather_fills_every_slot_of_every_rank_in_consecutive_gathers(monkeypatch, pieces, seed, ring_stream):
     capacity, nbytes, rounds = 512, 64 * pieces, 3
-    pcie_dma, space, machines, runtimes = _ranks(monkeypatch, capacity)
+    pcie_dma, space, machines, runtimes = _ranks(monkeypatch, capacity, ring_stream)
     generator = np.random.default_rng(100 * pieces + seed)
     segments = generator.integers(0, 256, size=(rounds, WORLD, nbytes), dtype=np.uint8)
     seen = [[None] * WORLD for _ in range(rounds)]
