@@ -114,7 +114,7 @@ def plan(
     if (
         runtime is not None
         and (
-            query.world_size <= 8
+            query.world_size in (2, 4, 8)
             or (query.world_size == 16 and query.surface.endswith(".all_gather_heads"))
         )
         and query.surface.startswith(("DcpAllToAll.", "DcpAllToAllPool."))

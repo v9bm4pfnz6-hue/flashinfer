@@ -635,7 +635,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
         # Push transport: TP2/TP4 always; TP8 only behind the opt-in
         # B12X_PCIE_DCP_LSE_PUSH_TP8 switch (process-constant, read at
         # compile-factory time).  TP4/TP8 index incoming rows by source rank.
-        self._push = self._world_size in (2, 4) or (
+        self._push = self._world_size in (2, 3, 4) or (
             self._world_size in (8, 9) and bool(push_tp8)
         )
         self._indexed_push = self._push and self._world_size != 2
@@ -647,11 +647,12 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
             self._destination_order = tuple(
                 self._rank ^ (step ^ 4) for step in range(8)
             )
-        elif self._push and self._world_size == 9:
-            # TP9 push rotates: at every step each rank writes to a different
+        elif self._push and self._world_size in (3, 9):
+            # Odd-world push rotates: at every step each rank writes to a different
             # destination, so no destination receives from all ranks at once.
             self._destination_order = tuple(
-                (self._rank + step) % 9 for step in range(9)
+                (self._rank + step) % self._world_size
+                for step in range(self._world_size)
             )
         else:
             self._destination_order = tuple(range(self._world_size))
