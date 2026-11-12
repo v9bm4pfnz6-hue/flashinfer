@@ -645,6 +645,48 @@ class _FlagLaunch:
             _publish_flag_sys(flag_addr, counter_addr)
 
 
+class _ExchangeFlagLaunch:
+    """Publish a neighbor completion flag and acquire our own in one 1x1 launch."""
+
+    @cute.jit
+    def __call__(
+        self,
+        peer_flag_ptr: cute.Pointer,
+        send_counter_ptr: cute.Pointer,
+        local_flag_ptr: cute.Pointer,
+        wait_counter_ptr: cute.Pointer,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            _one_tensor(peer_flag_ptr),
+            _one_tensor(send_counter_ptr),
+            _one_tensor(local_flag_ptr),
+            _one_tensor(wait_counter_ptr),
+        ).launch(
+            grid=(1, 1, 1),
+            block=(1, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        peer_flag: cute.Tensor,
+        send_counter: cute.Tensor,
+        local_flag: cute.Tensor,
+        wait_counter: cute.Tensor,
+    ) -> None:
+        _publish_flag_sys(
+            get_ptr_as_int64(peer_flag, Int64(0)),
+            get_ptr_as_int64(send_counter, Int64(0)),
+        )
+        _wait_flag_sys(
+            get_ptr_as_int64(local_flag, Int64(0)),
+            get_ptr_as_int64(wait_counter, Int64(0)),
+        )
+
+
 class _AddLaunch:
     def __init__(self, dtype_name: str, wait=False) -> None:
         self._dtype_name = dtype_name
@@ -1792,6 +1834,20 @@ def _compiled_flag(wait: bool) -> Callable:
 
 
 @functools.cache
+def _compiled_exchange_flag() -> Callable:
+    launch = _ExchangeFlagLaunch()
+    return _compile(
+        "comm.pcie_dma.exchange_flag",
+        ("exchange",),
+        launch,
+        _fake_ptr(Uint32, 4),
+        _fake_ptr(Uint32, 4),
+        _fake_ptr(Uint32, 4),
+        _fake_ptr(Uint32, 4),
+    )
+
+
+@functools.cache
 def _compiled_add(dtype_name: str, wait=False) -> Callable:
     dtype = _dtype_type(dtype_name)
     launch = _AddLaunch(dtype_name, wait)
@@ -1930,6 +1986,7 @@ class DmaLaunchers:
     tree_accum: tuple[tuple[tuple[int, int, bool], Callable], ...] = ()
     direct_steps: tuple[tuple[tuple[str, str], Callable], ...] = ()
     direct_wait_copy: Callable | None = None
+    exchange_flag: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -1946,6 +2003,7 @@ class DmaLaunchers:
             tuple(launcher for _, launcher in self.tree_accum),
             tuple(launcher for _, launcher in self.direct_steps),
             self.direct_wait_copy,
+            self.exchange_flag,
         )
 
     @property
@@ -2043,6 +2101,7 @@ def compile_launchers(
             for in_m, out_m in direct_variants
         ),
         direct_wait_copy=_compiled_direct_wait_copy() if direct_variants else None,
+        exchange_flag=_compiled_exchange_flag(),
     )
 
 
@@ -2080,6 +2139,26 @@ class DmaKernels:
         raw(
             _ptr(Uint32, flag_ptr, 4),
             _ptr(Uint32, counter_ptr, 4),
+            current_cuda_stream(),
+        )
+
+    def dma_exchange_flag(
+        self,
+        peer_flag_ptr: int,
+        send_counter_ptr: int,
+        local_flag_ptr: int,
+        wait_counter_ptr: int,
+    ) -> None:
+        raw = self._require_launchers().exchange_flag
+        if raw is None:
+            self.dma_set_flag(peer_flag_ptr, send_counter_ptr)
+            self.dma_wait_flag(local_flag_ptr, wait_counter_ptr)
+            return
+        raw(
+            _ptr(Uint32, peer_flag_ptr, 4),
+            _ptr(Uint32, send_counter_ptr, 4),
+            _ptr(Uint32, local_flag_ptr, 4),
+            _ptr(Uint32, wait_counter_ptr, 4),
             current_cuda_stream(),
         )
 

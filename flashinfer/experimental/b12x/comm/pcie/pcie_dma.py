@@ -412,17 +412,26 @@ class PCIeDmaAllReduce:
             FLAG_SLOTS, dtype=torch.int32, device=self.device
         )
         self._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32, device=self.device)
-        self._copy_stream = torch.cuda.Stream(device=self.device, priority=-1)
-        self._flag_stream = torch.cuda.Stream(device=self.device, priority=-1)
-        self._ring_stream = torch.cuda.Stream(device=self.device, priority=-1)
-        # Separate CE/flag streams for the a2a broadcast phase so allgather
-        # traffic overlaps reduce-scatter traffic instead of queueing
-        # behind it.
-        self._ag_copy_stream = torch.cuda.Stream(device=self.device, priority=-1)
-        self._ag_flag_stream = torch.cuda.Stream(device=self.device, priority=-1)
+        try:
+            _least_p, _greatest_p = torch.cuda.Stream.priority_range()
+            hi_prio = min(-1, int(_greatest_p))
+            ce_prio = min(-1, hi_prio + 1)
+        except Exception:
+            hi_prio = ce_prio = -1
+        self._copy_stream = torch.cuda.Stream(device=self.device, priority=ce_prio)
+        self._flag_stream = torch.cuda.Stream(device=self.device, priority=hi_prio)
+        self._ring_stream = torch.cuda.Stream(device=self.device, priority=hi_prio)
+        # Separate CE/flag streams for the broadcast phase so local D2D
+        # materialization runs on a second copy engine without blocking
+        # ring P2P forwarding or taking any SM CTAs.
+        self._ag_copy_stream = torch.cuda.Stream(device=self.device, priority=ce_prio)
+        self._ag_flag_stream = torch.cuda.Stream(device=self.device, priority=hi_prio)
         # Persistent cross-stream events: captured graphs keep references to
         # recorded events, so per-call temporaries must not be destroyed.
         self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+        self._ag_arrived_events = [
+            torch.cuda.Event() for _ in range((self.world_size - 1) * MAX_PIECES)
+        ]
         self._copied_events = [
             torch.cuda.Event() for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
         ]
@@ -1004,13 +1013,19 @@ class PCIeDmaAllReduce:
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
         done = steps * pieces
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
+        self._exchange_done_flag(kernels, prv, rank, done)
         return out
+
+    def _exchange_done_flag(self, kernels, peer_rank: int, local_rank: int, slot_idx: int) -> None:
+        peer_flag = self._flag_ptr(peer_rank, slot_idx)
+        send_ctr = self._counter_ptr(self._send_counters, slot_idx)
+        local_flag = self._flag_ptr(local_rank, slot_idx)
+        wait_ctr = self._counter_ptr(self._wait_counters, slot_idx)
+        if hasattr(kernels, 'dma_exchange_flag'):
+            kernels.dma_exchange_flag(peer_flag, send_ctr, local_flag, wait_ctr)
+        else:
+            kernels.dma_set_flag(peer_flag, send_ctr)
+            kernels.dma_wait_flag(local_flag, wait_ctr)
 
     def _run_bf16_gather(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """Ordered FP32 reduce-scatter with a lossless BF16 all-gather phase.
@@ -1195,12 +1210,7 @@ class PCIeDmaAllReduce:
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
         done = steps * pieces
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
+        self._exchange_done_flag(kernels, prv, rank, done)
         return out
 
     def _pick_direct_pieces(self, shard_elems: int) -> int:
@@ -1264,8 +1274,11 @@ class PCIeDmaAllReduce:
         main = torch.cuda.current_stream(self.device)
         ring_stream = getattr(self, '_ring_stream', None) or main
         copy_stream = self._copy_stream
+        ag_copy_stream = getattr(self, '_ag_copy_stream', None) or copy_stream
         flag_stream = self._flag_stream
         add_done = self._piece_events
+        ag_events_raw = getattr(self, '_ag_arrived_events', None)
+        ag_arrived = ag_events_raw if (ag_events_raw is not None and (total_shard_elems >= 1200000 or self.device.type != 'cuda')) else None
         copied = self._copied_events
         total_steps = (world - 1) if reduce_scatter_only else 2 * (world - 1)
         done_slot = FLAG_SLOTS - 3
@@ -1303,6 +1316,8 @@ class PCIeDmaAllReduce:
 
             self._input_ready.record(main)
             copy_stream.wait_event(self._input_ready)
+            if ag_copy_stream is not copy_stream:
+                ag_copy_stream.wait_event(self._input_ready)
             flag_stream.wait_event(self._input_ready)
             if ring_stream is not main:
                 ring_stream.wait_event(self._input_ready)
@@ -1338,7 +1353,9 @@ class PCIeDmaAllReduce:
                         send_dst = scratch_ptr(nxt, k, p, bf16_piece_bytes)
 
                     with torch.cuda.stream(copy_stream):
-                        if k > 0:
+                        if k > world - 1 and ag_arrived is not None:
+                            copy_stream.wait_event(ag_arrived[(k - world) * pieces + p])
+                        elif k > 0:
                             copy_stream.wait_event(add_done[p])
                         kernels.dma_copy(send_dst, send_src, send_bytes)
                         copied[slot(k, p)].record(copy_stream)
@@ -1353,8 +1370,8 @@ class PCIeDmaAllReduce:
                         self._counter_ptr(self._wait_counters, slot(k, p)),
                         self._counter_ptr(self._wait_done, slot(k, p)),
                     )
-                    with torch.cuda.stream(ring_stream):
-                        if reduce_phase:
+                    if reduce_phase:
+                        with torch.cuda.stream(ring_stream):
                             in_m = "bf16" if k == 0 else mid_mode
                             out_m = "bf16" if k == world - 2 else mid_mode
                             recv_bytes = bf16_piece_bytes if k == 0 else mid_piece_bytes
@@ -1381,7 +1398,24 @@ class PCIeDmaAllReduce:
                                 piece_elems,
                                 wait=wait,
                             )
-                        else:
+                            add_done[p].record(ring_stream)
+                    elif ag_arrived is not None:
+                        wire_in = scratch_ptr(rank, k, p, bf16_piece_bytes)
+                        ag_idx = (k - (world - 1)) * pieces + p
+                        with torch.cuda.stream(ring_stream):
+                            kernels.dma_wait_flag(*wait[:2])
+                            ag_arrived[ag_idx].record(ring_stream)
+                        with torch.cuda.stream(ag_copy_stream):
+                            ag_copy_stream.wait_event(ag_arrived[ag_idx])
+                            if k == world - 1 and in_base == out_base:
+                                ag_copy_stream.wait_event(copied[slot(0, p)])
+                            kernels.dma_copy(
+                                out_chunk_ptr(recv_chunk, p),
+                                wire_in,
+                                bf16_piece_bytes,
+                            )
+                    else:
+                        with torch.cuda.stream(ring_stream):
                             if k == world - 1 and in_base == out_base:
                                 ring_stream.wait_event(copied[slot(0, p)])
                             wire_in = scratch_ptr(rank, k, p, bf16_piece_bytes)
@@ -1391,19 +1425,14 @@ class PCIeDmaAllReduce:
                                 piece_elems,
                                 wait=wait,
                             )
-                        add_done[p].record(ring_stream)
+                            add_done[p].record(ring_stream)
 
             with torch.cuda.stream(ring_stream):
                 ring_stream.wait_stream(copy_stream)
+                if ag_copy_stream is not copy_stream:
+                    ring_stream.wait_stream(ag_copy_stream)
                 ring_stream.wait_stream(flag_stream)
-                kernels.dma_set_flag(
-                    self._flag_ptr(prv, done_slot),
-                    self._counter_ptr(self._send_counters, done_slot),
-                )
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, done_slot),
-                    self._counter_ptr(self._wait_counters, done_slot),
-                )
+                self._exchange_done_flag(kernels, prv, rank, done_slot)
             if ring_stream is not main:
                 main.wait_stream(ring_stream)
         return out
@@ -1574,13 +1603,7 @@ class PCIeDmaAllReduce:
         if ring_stream is not main:
             ring_stream.wait_stream(main)
         with torch.cuda.stream(ring_stream):
-            self._kernels.dma_set_flag(
-                self._flag_ptr((rank - 1) % world, done),
-                self._counter_ptr(self._send_counters, done),
-            )
-            self._kernels.dma_wait_flag(
-                self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-            )
+            self._exchange_done_flag(self._kernels, (rank - 1) % world, rank, done)
         if ring_stream is not main:
             main.wait_stream(ring_stream)
 
@@ -1812,6 +1835,12 @@ class PCIeDmaAllReduce:
             )
             self._kernels.dma_wait_flag(
                 flag, self._counter_ptr(self._wait_counters, slot)
+            )
+            self._kernels.dma_exchange_flag(
+                flag,
+                self._counter_ptr(self._send_counters, slot),
+                flag,
+                self._counter_ptr(self._wait_counters, slot),
             )
             scratch = flag + 16
             self._kernels.dma_copy(scratch, scratch, 16)
