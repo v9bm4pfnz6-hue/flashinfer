@@ -70,6 +70,61 @@ def test_dcp_world3_staging_layout_and_direct_plan() -> None:
     assert lse_plan.query.world_size == 3 and lse_plan.query.rank == 1
 
 
+def _declared_plans(world_size: int) -> dict:
+    """Head-gather and LSE reduce-scatter plans of rank 1 for four rows and eleven heads per rank."""
+    total_heads = 11 * world_size
+    layout = _staging_layout(
+        signal_bytes=16384,
+        world_size=world_size,
+        max_batch_size=32,
+        total_heads=total_heads,
+        head_dim=512,
+        query_head_dim=576,
+    )
+    runtime = SimpleNamespace(
+        world_size=world_size,
+        rank=1,
+        device=torch.device('cpu'),
+        max_batch_size=32,
+        total_heads=total_heads,
+        heads_per_rank=11,
+        head_dim=512,
+        query_head_dim=576,
+        _slot_bytes=layout.slot_bytes,
+        _signal_ptrs=tuple(100 * (peer + 1) for peer in range(world_size)),
+        _signal_bytes=16384,
+        _threads_override=0,
+        _block_limit_override=64,
+        _resolve_launch_config=lambda threads, block_limit, max_threads=512: (min(threads, max_threads), block_limit),
+    )
+    calls = {
+        'DcpAllToAll.all_gather_heads': {
+            'local_input': torch.zeros((4, 11, 576), dtype=torch.float8_e4m3fn),
+            'out': torch.zeros((4, total_heads, 576), dtype=torch.float8_e4m3fn),
+        },
+        'DcpAllToAll.lse_reduce_scatter': {
+            'partial_output': torch.zeros((4, total_heads, 512), dtype=torch.bfloat16),
+            'partial_lse': torch.zeros((4, total_heads), dtype=torch.float32),
+        },
+    }
+    return {
+        surface: pcie.plan(pcie.query_from_runtime(runtime, surface=surface, call=call), runtime=runtime)
+        for surface, call in calls.items()
+    }
+
+
+def test_dcp_world3_declares_its_launch_like_world9_without_a_transport_race() -> None:
+    """Two, four and eight ranks race transports for the head gather and the LSE reduce-scatter.
+
+    Three ranks declare the caller's launch, as nine do: the three subgroups of a nine-rank world
+    prepare the same collective side by side and take one launch geometry from their caller.
+    """
+    three, four, nine = (_declared_plans(world_size) for world_size in (3, 4, 9))
+    for surface in ('DcpAllToAll.all_gather_heads', 'DcpAllToAll.lse_reduce_scatter'):
+        assert three[surface].contract == nine[surface].contract, surface
+        assert three[surface].contract != four[surface].contract, surface
+
+
 def test_dcp_world3_lse_push_uses_rotated_perfect_matching(monkeypatch) -> None:
     compiled = []
 
