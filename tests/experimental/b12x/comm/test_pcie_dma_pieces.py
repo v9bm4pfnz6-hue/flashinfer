@@ -37,3 +37,26 @@ def test_override_wins_when_usable_and_unknown_shapes_keep_two():
     assert pick(8, 3072, 3584, override=4) == 4
     assert pick(8, 4096, 7168) == 2
     assert pick(8, 64, 7168) == 1  # 112 KiB shard: one piece
+
+
+@pytest.mark.parametrize("world,mode,expected", [(9, "fp32", 2), (8, "fp32", 2), (9, "fp24", 2)])
+def test_direct_ring_large_aligned_shards(world, mode, expected):
+    ring = SimpleNamespace(world_size=world, _direct_mode=mode, _pieces_override=0)
+    assert PCIeDmaAllReduce._pick_direct_pieces(ring, 1 << 20) == expected
+
+
+@pytest.mark.parametrize("shard,expected", [(128, 1), (1 << 19, 2), ((1 << 20) - 128, 1), (1 << 20, 2)])
+def test_direct_ring_piece_alignment_and_minimum_bytes(shard, expected):
+    ring = SimpleNamespace(world_size=9, _direct_mode="fp32", _pieces_override=0)
+    assert PCIeDmaAllReduce._pick_direct_pieces(ring, shard) == expected
+
+
+def test_direct_ring_explicit_piece_choice_is_preserved():
+    ring = SimpleNamespace(world_size=9, _direct_mode="fp32", _pieces_override=2)
+    assert PCIeDmaAllReduce._pick_direct_pieces(ring, 3670016) == 2
+
+
+@pytest.mark.parametrize("shard", [1835008, 3670016, 1916928])
+def test_direct_ring_measured_prefill_extents(shard):
+    ring = SimpleNamespace(world_size=9, _direct_mode="fp32", _pieces_override=0)
+    assert PCIeDmaAllReduce._pick_direct_pieces(ring, shard) == 4

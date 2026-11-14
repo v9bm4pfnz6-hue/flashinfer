@@ -219,15 +219,17 @@ def _reference_ring_bf16(inputs: torch.Tensor) -> torch.Tensor:
     return torch.stack(chunks).reshape(-1)
 
 
-def test_the_runtime_takes_two_pieces_only_when_each_holds_512_kib():
+@pytest.mark.parametrize("mode,large_pieces", [("fp32", 4), ("fp24", 2)])
+def test_direct_piece_selection_preserves_the_512_kib_floor(mode, large_pieces):
     from b12x.comm.pcie import pcie_dma
 
     rt = pcie_dma.PCIeDmaAllReduce.__new__(pcie_dma.PCIeDmaAllReduce)
+    rt.world_size, rt._direct_mode = WORLD, mode
     assert rt._pick_direct_pieces(512) == 1
     assert rt._pick_direct_pieces(262144 - 256) == 1
     assert rt._pick_direct_pieces(524288) == 2
     # 4,608 x 7,168 BF16 elements on nine ranks.
-    assert rt._pick_direct_pieces(4608 * 7168 // WORLD) == 2
+    assert rt._pick_direct_pieces(4608 * 7168 // WORLD) == large_pieces
     rt._pieces_override = 2
     assert rt._pick_direct_pieces(512) == 1
 

@@ -1219,6 +1219,11 @@ class PCIeDmaAllReduce:
             return shard_elems % (p * 128) == 0 and (p == 1 or (shard_elems * 2) // p >= (512 << 10))
         if 1 <= override <= MAX_PIECES and usable(override):
             return override
+        # Measured TP9 prefill extents: 2304/4608 x 7168 all-reduce and 4608 x 3744
+        # packed reduce-scatter. Other extents retain two pieces; four does not help uniformly.
+        if (self.world_size == 9 and self._direct_mode == "fp32"
+                and shard_elems in (1835008, 3670016, 1916928) and usable(4)):
+            return 4
         return 2 if usable(2) else 1
 
     def _run_direct_bf16(

@@ -60,6 +60,9 @@ def _direct_ranks(monkeypatch, elems_per_shard=256, pieces_override=1):
         rt._tree, rt._closed, rt._direct_mode = None, False, "fp32"
         rt.shard_capacity = capacity
         rt._pieces_override = pieces_override
+        # Small emulated payloads still exercise every requested piece and flag slot.
+        # The production selector's 512 KiB transfer floor is covered separately.
+        rt._pick_direct_pieces = lambda elems, rt=rt: rt._pieces_override
         rt._flags_base = list(slabs)
         rt._scratch_base = [b + flags_bytes for b in slabs]
         rt._send_counters = emulator._FakeTensor(space, pcie_dma.FLAG_SLOTS * 4, torch.int32)
@@ -101,7 +104,7 @@ def _tensor_on_space(space, values: torch.Tensor):
     return _FakeBF16(), addr
 
 
-@pytest.mark.parametrize('pieces', [1, 2])
+@pytest.mark.parametrize('pieces', [1, 2, 4, 8])
 @pytest.mark.parametrize('in_place', [False, True])
 @pytest.mark.parametrize('seed', [0, 1, 2, 3])
 def test_decoupled_ag_direct_ring_consecutive_calls_bit_exact(monkeypatch, pieces, in_place, seed):
