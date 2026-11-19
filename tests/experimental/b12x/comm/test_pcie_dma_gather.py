@@ -12,10 +12,29 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+
+
+def test_prepared_gather_selects_two_pieces_for_measured_tp9_route_shards(monkeypatch):
+    from b12x.comm.pcie._dma_preparation import gather_query_from_metadata
+
+    channel = SimpleNamespace(world_size=9, rank=0, direct_mode="fp32", max_bytes=64 << 20,
+        shard_capacity=8 << 20, gather_capacity=8 << 20, _fp8="", _bf16_gather=False,
+        _pieces_override=0, _a2a_chunks_override=0, _fp8_stage=None,
+        _fp8_stage_stride=0, _bf16_stage=None, tree=None)
+    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_ISLAND", "2")
+    for rows in (512, 1024, 1280, 1536, 1792, 2048, 2304):
+        q = gather_query_from_metadata(channel, shape=(rows, 624), dtype=torch.bfloat16)
+        assert q.call["gather_pieces"] == 2
+    q = gather_query_from_metadata(channel, shape=(256, 624), dtype=torch.bfloat16)
+    assert "gather_pieces" not in q.call
+    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_ISLAND", "0")
+    q = gather_query_from_metadata(channel, shape=(2048, 624), dtype=torch.bfloat16)
+    assert "gather_pieces" not in q.call
 
 _spec = importlib.util.spec_from_file_location(
     "_pcie_dma_tree_emulator", pathlib.Path(__file__).with_name("test_pcie_dma_tree.py"))

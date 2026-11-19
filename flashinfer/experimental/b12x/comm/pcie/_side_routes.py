@@ -14,6 +14,10 @@ import functools
 # links.
 SIDE_ENTRY_RANKS = (5, 4, 6, 7, 8, 2, 8, 1, 7)
 
+# Cyclic shifts of this order give eight one-to-one send steps. Each step
+# sends two or three fragments in each direction over the 5|4 bridge.
+PAIR_PUSH_ORDER = (8, 0, 1, 2, 4, 6, 3, 7, 5)
+
 
 @functools.cache
 def side_entry_phases() -> tuple:

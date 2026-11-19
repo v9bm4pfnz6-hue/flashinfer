@@ -3,6 +3,41 @@ import pytest
 from flashinfer.experimental.b12x.comm.pcie import side_prefill as side
 
 
+def test_whole_shard_phases_wait_for_the_sender_and_enter_each_leaf_once():
+    leaves = ((0, 1), (2, 3), (4, 5), (6, 7), (8,))
+    held = [{r} for r in range(side.WORLD)]
+    crossings = {r: [0] * len(leaves) for r in range(side.WORLD)}
+    for phase in side.prefix_phases():
+        arrived = []
+        for sender, owner, child in phase:
+            assert owner in held[sender] and owner not in held[child]
+            arrived.append((child, owner))
+            for i, leaf in enumerate(leaves):
+                if child in leaf and sender not in leaf:
+                    crossings[owner][i] += 1
+        assert len(set(arrived)) == len(arrived)
+        for child, owner in arrived:
+            held[child].add(owner)
+    assert all(len(owners) == side.WORLD for owners in held)
+    for owner, counts in crossings.items():
+        assert counts == [int(owner not in leaf) for leaf in leaves]
+
+
+def test_kimi_pushed_pairs_issue_one_sender_per_receiver():
+    from b12x.comm.pcie._dcp_a2a_cute import _AllGatherPairLaunch, _pair_launcher_key
+
+    routes = [_AllGatherPairLaunch(9, r, 512, True, True, True, side_entry=True)._push_peers for r in range(9)]
+    for r, peers in enumerate(routes):
+        assert set(peers) == set(range(9)) - {r}
+    for targets in zip(*routes, strict=True):
+        assert set(targets) == set(range(9))
+        assert sum(targets[r] in side.SIDES[1] for r in side.SIDES[0]) in (2, 3)
+    flat = _AllGatherPairLaunch(9, 4, 512, True, True, True)
+    assert flat._push_peers == tuple(r for r in range(9) if r != 4) and not flat._pair_acquire
+    assert _pair_launcher_key(9, 4, 512, True, True, True)[-1] == "push"
+    assert _pair_launcher_key(9, 4, 512, True, True, True, side_entry=True)[-1] != "push"
+
+
 @pytest.mark.parametrize("ordered", [False, True])
 def test_tile_ownership_messages_and_arena(ordered):
     copies, sums, broadcasts, temp, required = side.schedule(ordered)

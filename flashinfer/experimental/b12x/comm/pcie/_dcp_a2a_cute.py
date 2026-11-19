@@ -29,7 +29,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._side_routes import SIDE_ENTRY_RANKS, side_entry_phases
+from ._side_routes import PAIR_PUSH_ORDER, SIDE_ENTRY_RANKS, side_entry_phases
 from ._dcp_cute_common import (
     _membar_sys,
     block_pair_barrier,
@@ -2467,10 +2467,17 @@ class _AllGatherPairLaunch(_DCPA2ABase):
         device_slot_selection: bool,
         kimi_topk: bool,
         push: bool = False,
+        side_entry: bool = False,
     ) -> None:
         super().__init__(world_size, rank, threads, device_slot_selection)
         self._kimi_topk = bool(kimi_topk)
         self._push = bool(push)
+        self._pair_acquire = world_size == 9 and kimi_topk and push and side_entry
+        if self._pair_acquire:
+            index = PAIR_PUSH_ORDER.index(rank)
+            self._push_peers = PAIR_PUSH_ORDER[index + 1:] + PAIR_PUSH_ORDER[:index]
+        else:
+            self._push_peers = tuple(peer for peer in range(world_size) if peer != rank)
 
     @cute.jit
     def __call__(
@@ -3090,32 +3097,34 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                     ).toint()
                 )
             values = ld_global_v4_u32(source_address)
-            for peer in cutlass.range_constexpr(self._world_size):
-                if cutlass.const_expr(peer != self._rank):
-                    staged_pack = (
-                        Int64(row) * peers
-                        + Int64(self._rank if self._rank < peer else self._rank - 1)
-                    ) * Int64(combined_packs) + Int64(linear)
-                    st_global_v4_u32(
-                        (
-                            self._staging_words(staging[peer] + slot_offset)
-                            + staged_pack * Int64(4)
-                        ).toint(),
-                        *values,
-                    )
+            for step in cutlass.range_constexpr(self._world_size - 1):
+                peer = self._push_peers[step]
+                staged_pack = (
+                    Int64(row) * peers
+                    + Int64(self._rank if self._rank < peer else self._rank - 1)
+                ) * Int64(combined_packs) + Int64(linear)
+                st_global_v4_u32(
+                    (
+                        self._staging_words(staging[peer] + slot_offset)
+                        + staged_pack * Int64(4)
+                    ).toint(),
+                    *values,
+                )
             linear += Int32(self._threads)
 
-        block_pair_barrier(
-            signals,
-            self_signal=signals[self._rank],
-            rank=self._rank,
-            world_size=self._world_size,
-            max_blocks=_MAX_BLOCKS,
-        )
-        # Acquire the peers' pushed rows before reading them locally.
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
+        if cutlass.const_expr(self._pair_acquire):
+            block_pair_barrier_acquire(
+                signals, self_signal=signals[self._rank], rank=self._rank,
+                world_size=self._world_size, max_blocks=_MAX_BLOCKS,
+            )
+        else:
+            block_pair_barrier(
+                signals, self_signal=signals[self._rank], rank=self._rank,
+                world_size=self._world_size, max_blocks=_MAX_BLOCKS,
+            )
+            if Int32(tidx) == Int32(0):
+                _membar_sys()
+            cute.arch.sync_threads()
 
         row_first = Int32(self._world_size) * first_packs
         output_row_first = row_first
@@ -3689,6 +3698,7 @@ def _pair_launcher_key(
     device_slot_selection: bool,
     kimi_topk: bool,
     push: bool = False,
+    side_entry: bool = False,
 ) -> tuple[object, ...]:
     """Return the cache key for a paired all-gather launcher."""
     key = (
@@ -3698,7 +3708,8 @@ def _pair_launcher_key(
         bool(device_slot_selection),
         bool(kimi_topk),
     )
-    # The default pull transport keeps its historical key exactly.
+    if push and world_size == 9 and kimi_topk and side_entry:
+        return key + ("tp9_balanced_push_acquire",)
     return key + ("push",) if push else key
 
 
@@ -3709,6 +3720,7 @@ def is_all_gather_pair_prepared(
     device_slot_selection: bool,
     kimi_topk: bool = False,
     push: bool | None = None,
+    side_entry: bool | None = None,
 ) -> bool:
     return (
         _pair_launcher_key(
@@ -3718,6 +3730,7 @@ def is_all_gather_pair_prepared(
             device_slot_selection,
             kimi_topk,
             pair_push_enabled() if push is None else push,
+            gather_island_design(world_size) == "side-entry" if side_entry is None else side_entry,
         )
         in _PREPARED_PAIR_LAUNCHERS
     )
@@ -3731,6 +3744,7 @@ def _get_compiled_all_gather_pair(
     device_slot_selection: bool,
     kimi_topk: bool = False,
     push: bool = False,
+    side_entry: bool = False,
 ) -> Callable:
     """Compile and retain one paired all-gather launcher specialization."""
     launch = _AllGatherPairLaunch(
@@ -3740,6 +3754,7 @@ def _get_compiled_all_gather_pair(
         device_slot_selection,
         kimi_topk,
         push,
+        side_entry,
     )
     key = _pair_launcher_key(
         world_size,
@@ -3748,6 +3763,7 @@ def _get_compiled_all_gather_pair(
         device_slot_selection,
         kimi_topk,
         push,
+        side_entry,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -4068,6 +4084,7 @@ def all_gather_pair_kimi_topk(
     slot_delta_256b = _slot_delta_256b(slot_delta_bytes)
     if launcher is None:
         push = pair_push_enabled()
+        side_entry = gather_island_design(world_size) == "side-entry"
         launcher = _get_compiled_all_gather_pair(
             world_size,
             rank,
@@ -4075,9 +4092,10 @@ def all_gather_pair_kimi_topk(
             device_slot_selection,
             True,
             push,
+            side_entry,
         )
         if not device_slot_selection:
-            _get_compiled_all_gather_pair(world_size, rank, 512, True, True, push)
+            _get_compiled_all_gather_pair(world_size, rank, 512, True, True, push, side_entry)
     launcher(
         local_down_ptr,
         local_router_ptr,

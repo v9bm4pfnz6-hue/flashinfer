@@ -24,19 +24,41 @@ FLAG_WORDS = BCAST_READY + TILES
 LOCAL_INPUT = 1
 MISSING = -1
 
-# (foreign combiner, broadcast entry, near chain direction, far chain direction).
-# Each owner rotates roles over the four pieces to spread load across pair uplinks.
-ROUTES = (
-    ((7, 6, 1, 1), (5, 4, 1, 1), (4, 5, 1, -1), (7, 6, 1, 1)),
-    ((6, 5, -1, -1), (7, 7, -1, -1), (7, 6, -1, 1), (4, 4, -1, 1)),
-    ((5, 5, 1, -1), (6, 5, 1, -1), (6, 7, 1, -1), (6, 7, 1, -1)),
-    ((5, 7, -1, -1), (4, 5, -1, -1), (7, 7, -1, -1), (5, 4, -1, 1)),
-    ((2, 8, 1, -1), (1, 2, 1, 1), (8, 8, 1, -1), (0, 8, 1, -1)),
-    ((0, 8, -1, 1), (8, 8, -1, -1), (8, 1, -1, -1), (8, 1, -1, -1)),
-    ((8, 8, 1, 1), (2, 8, 1, 1), (0, 8, 1, -1), (3, 8, 1, 1)),
-    ((3, 2, -1, 1), (8, 1, -1, -1), (8, 2, -1, 1), (1, 8, -1, -1)),
-    ((5, 4, 1, 1), (4, 4, 1, 1), (6, 6, 1, 1), (4, 6, -1, 1)),
+# Foreign FP32 combiner for each of an owner's four producer tiles.
+COMBINERS = (
+    (7, 5, 4, 7), (6, 7, 7, 4), (5, 6, 6, 6),
+    (5, 4, 7, 5), (2, 1, 8, 0), (0, 8, 8, 8),
+    (8, 2, 0, 3), (3, 8, 8, 1), (5, 4, 6, 4),
 )
+
+# Parent of each receiver, indexed by the row owner and receiver. The owner's
+# -1 entry roots its tree. The three phases send one whole shard across the
+# bridge and one into each other leaf. The choice of forwarders accounts for
+# the attention and MoE traffic already using the paired uplinks.
+PREFIX_PARENTS = (
+    (-1, 0, 3, 0, 5, 0, 5, 6, 3),
+    (1, -1, 1, 2, 6, 4, 1, 6, 2),
+    (1, 2, -1, 2, 5, 6, 2, 6, 1),
+    (3, 0, 3, -1, 7, 4, 7, 3, 0),
+    (1, 8, 3, 8, -1, 4, 7, 4, 4),
+    (8, 0, 8, 2, 5, -1, 7, 5, 5),
+    (8, 0, 3, 8, 5, 6, -1, 6, 6),
+    (1, 8, 8, 2, 7, 4, 7, -1, 7),
+    (1, 8, 3, 8, 8, 4, 7, 4, -1),
+)
+
+
+@lru_cache(maxsize=1)
+def prefix_phases():
+    phases = [[], [], []]
+    for owner, parents in enumerate(PREFIX_PARENTS):
+        arrived = {owner}
+        for phase in phases:
+            children = [r for r, parent in enumerate(parents) if r not in arrived and parent in arrived]
+            phase.extend((parents[child], owner, child) for child in children)
+            arrived.update(children)
+        assert len(arrived) == WORLD
+    return tuple(tuple(phase) for phase in phases)
 
 
 @dataclass(frozen=True)
@@ -58,22 +80,15 @@ class Sum:
 
 
 def route(owner, piece):
-    combiner, entry, near_step, far_step = ROUTES[owner][piece]
-    near, far = SIDES if owner in SIDES[0] else SIDES[::-1]
+    combiner = COMBINERS[owner][piece]
+    far = SIDES[1] if owner in SIDES[0] else SIDES[0]
     order = [(owner + 1 + i) % WORLD for i in range(WORLD)]
     start = next(i for i, rank in enumerate(order) if rank in far)
     end = start + len(far)
-    assert set(order[start:end]) == set(far) and combiner in far and entry in far
-
-    def chain(group, first, step):
-        nodes = [
-            group[(group.index(first) + i * step) % len(group)]
-            for i in range(len(group))
-        ]
-        return tuple(zip(nodes, nodes[1:]))
-
-    edges = (
-        ((owner, entry),) + chain(near, owner, near_step) + chain(far, entry, far_step)
+    assert set(order[start:end]) == set(far) and combiner in far
+    edges = tuple(
+        (sender, child) for phase in prefix_phases()
+        for sender, source, child in phase if source == owner
     )
     return combiner, order[:start], order[start:end], order[end:], edges
 
@@ -296,12 +311,8 @@ class SidePipeline:
             or shared.world != WORLD
         ):
             raise ValueError("side prefill requires the TP9 ordered FP32 DMA transport")
-        all_copies, all_sums, all_bcast, self.temporary, required = schedule(ordered)
-        self.copies, self.sums, self.broadcast = (
-            all_copies[self.rank],
-            all_sums[self.rank],
-            all_bcast[self.rank],
-        )
+        all_copies, all_sums, _, self.temporary, required = schedule(ordered)
+        self.copies, self.sums = all_copies[self.rank], all_sums[self.rank]
         self.arena_bytes = 16 * runtime.shard_capacity
         if max(required, ROWS * WIDTH * 2) > self.arena_bytes:
             raise ValueError("side prefill inbox exceeds the existing ring arena")
@@ -357,8 +368,6 @@ class SidePipeline:
         _publish[(1,)](self.flags, self.epoch, 0, num_warps=1)
         for msg in self.copies:
             _wait_one[(1,)](self.flags, self.epoch, LOCAL_READY + msg.tile, num_warps=1)
-        for tile, _, _ in self.broadcast:
-            _wait_one[(1,)](self.flags, self.epoch, BCAST_READY + tile, num_warps=1)
         temp16 = self.arena_view(self.temporary, (ELEMENTS,), torch.bfloat16)
         temp32 = self.arena_view(self.temporary, (ELEMENTS,), torch.float32)
         for i, s in enumerate(self.sums):
@@ -467,18 +476,27 @@ class SidePipeline:
         fence()
 
     def gather_prefix(self, prefix, fence):
-        """Broadcast each finished owner tile once across the bridge and forward within each side."""
+        """Gather whole residual shards after their four producer tiles have been consumed."""
+        if prefix.shape != (ROWS, WIDTH) or prefix.dtype != torch.bfloat16 or not prefix.is_contiguous():
+            raise ValueError("side gather requires one contiguous BF16 residual wave")
         main = torch.cuda.current_stream(self.device)
-        self.epoch.add_(1)
-        for tile, owner, children in self.broadcast:
-            offset = tile * ELEMENTS * 2
-            if owner:
-                source = prefix.data_ptr() + offset
-            else:
-                _wait_one[(1,)](self.flags, self.epoch, BCAST_READY + tile, num_warps=1)
-                source = self.bases[self.rank] + offset
-                self.copy(prefix.data_ptr() + offset, source, ELEMENTS * 2, main)
-            for child in children:
-                self.copy(self.bases[child] + offset, source, ELEMENTS * 2, main)
-                self.signal(child, BCAST_READY + tile)
+        shard_bytes = PIECES * ELEMENTS * 2
+        local = self.bases[self.rank]
+        output = prefix.data_ptr()
+        for phase in prefix_phases():
+            for sender, owner, child in phase:
+                if sender != self.rank:
+                    continue
+                offset = ((owner + 1) % WORLD) * shard_bytes
+                source = output if owner == self.rank else local
+                self.copy(self.bases[child] + offset, source + offset, shard_bytes, main)
+            # Every rank participates so forwarders see all peer DMA from this phase.
+            fence()
+        start = ((self.rank + 1) % WORLD) * shard_bytes
+        end = start + shard_bytes
+        if start:
+            self.copy(output, local, start, main)
+        if end < WORLD * shard_bytes:
+            self.copy(output + end, local + end, WORLD * shard_bytes - end, main)
+        # A peer may lease the same arena for the next reduction after this barrier.
         fence()

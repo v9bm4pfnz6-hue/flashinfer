@@ -156,11 +156,14 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     elif surface.endswith("kimi_topk16"):
         metadata["threads"] = int(call.get("threads", 256))
     if surface.endswith(("all_gather_pair", "all_gather_pair_kimi_topk")):
-        from ._dcp_a2a_cute import pair_push_enabled
+        from ._dcp_a2a_cute import gather_island_design, pair_push_enabled
 
         # Only present when on, so default (pull) queries keep their identity.
         if pair_push_enabled():
             metadata["pair_transport"] = "push"
+            if (surface.endswith("all_gather_pair_kimi_topk")
+                    and gather_island_design(int(runtime.world_size)) == "side-entry"):
+                metadata["gather_topology"] = "side-entry"
     if surface.endswith("all_gather_heads") and metadata.get(
         "gather_transport"
     ) == "barrier":
@@ -257,6 +260,7 @@ def compile_dcp_surface(query_payload, ordinal):
                     slot,
                     True,
                     call.get("pair_transport") == "push",
+                    call.get("gather_topology") == "side-entry",
                 )
                 for slot in (False, True)
             }

@@ -182,17 +182,17 @@ def gather_query_from_metadata(
         raise ValueError(
             "DMA gather segments are whole 16-byte packs within the ring's shard capacity"
         )
-    return query_from_runtime(
-        runtime,
-        surface=_SURFACE,
-        call=FrozenMapping(
-            {
-                "operation": "all_gather",
-                "shape": tuple(shape),
-                "dtype": str(dtype).removeprefix("torch."),
-            }
-        ),
-    )
+    call = {"operation": "all_gather", "shape": tuple(shape),
+            "dtype": str(dtype).removeprefix("torch.")}
+    from ._dcp_a2a_cute import gather_island_design
+    if (runtime.world_size == 9 and getattr(runtime, "direct_mode", "") == "fp32"
+            and dtype == torch.bfloat16 and len(shape) == 2 and shape[1] == 624
+            and shape[0] in (512, 1024, 1280, 1536, 1792, 2048, 2304)
+            and gather_island_design(9) == "side-entry"):
+        # Each copy engine forwards the first half of a packed TP9 routing shard
+        # while the second arrives. The registered slot and FP32 words stay intact.
+        call["gather_pieces"] = 2
+    return query_from_runtime(runtime, surface=_SURFACE, call=FrozenMapping(call))
 
 
 def accumulate_variants(call, tree=()) -> tuple:
@@ -260,7 +260,8 @@ class _DmaExecutionState:
         """Ring all-gather into the runtime's gather_slots view; release_gather ends it."""
         self.require_runtime(self.runtime)
         torch.cuda.set_device(self.runtime.device)
-        self.runtime._run_gather(self.runtime._gather_segment_bytes(slots))
+        self.runtime._run_gather(self.runtime._gather_segment_bytes(slots),
+                                 pieces=self.query.call.get("gather_pieces"))
         return slots
 
     def release_gather(self) -> None:
