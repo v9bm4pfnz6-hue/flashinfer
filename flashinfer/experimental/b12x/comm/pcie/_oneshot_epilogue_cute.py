@@ -1039,14 +1039,16 @@ def compile_oneshot_add_variants(payload, ordinal):
         ("pull", int(q["eager_threads"])),
     ]
     if stage_input:
-        transports.extend([
-            ("remote_push_ll", 128),
-            ("remote_push_simple", 128),
-            ("remote_push_full", 256),
-            ("remote_push_rsag", 256),
-        ])
-        if world_size == 9:
-            transports.append(("remote_push_rsag_side", 256))
+        for th in (128, 256, 512):
+            transports.extend([
+                ("pull", th),
+                ("remote_push_ll", th),
+                ("remote_push_simple", th),
+                ("remote_push_full", th),
+                ("remote_push_rsag", th),
+            ])
+            if world_size == 9:
+                transports.append(("remote_push_rsag_side", th))
     result = {}
     with torch.cuda.device(int(ordinal)):
         for tr, th in transports:

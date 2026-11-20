@@ -1283,7 +1283,7 @@ class PCIeDmaAllReduce:
         flag_stream = self._flag_stream
         add_done = self._piece_events
         ag_events_raw = getattr(self, '_ag_arrived_events', None)
-        ag_arrived = ag_events_raw if (ag_events_raw is not None and (total_shard_elems >= 1200000 or self.device.type != 'cuda')) else None
+        ag_arrived = ag_events_raw if (ag_events_raw is not None and (total_shard_elems >= 700000 or self.device.type != 'cuda')) else None
         copied = self._copied_events
         total_steps = (world - 1) if reduce_scatter_only else 2 * (world - 1)
         done_slot = FLAG_SLOTS - 3

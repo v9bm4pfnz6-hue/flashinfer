@@ -218,7 +218,7 @@ def bind(plan: Plan, **kwargs: Any) -> Binding:
     )
 
 
-def run(*, binding: Binding):
+def run(*, binding: Binding, skip_workspace_zero: bool = False):
     """Run a binding through its prepared or heuristic native launch path."""
     plan = binding.plan
     if plan is not None:
@@ -280,7 +280,7 @@ def run(*, binding: Binding):
 
     if isinstance(binding, TokenOuterBinding):
         return binding.run()
-    return _run(binding=binding)
+    return _run(binding=binding, skip_workspace_zero=skip_workspace_zero)
 
 
 def expand_scales(experts: PreparedExperts) -> bool:

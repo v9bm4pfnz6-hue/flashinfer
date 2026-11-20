@@ -13722,7 +13722,7 @@ def _finalize_trellis_output(
     return target
 
 
-def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
+def b12x_moe_fp4(*, binding: TPMoEFP4Binding, skip_workspace_zero: bool = False) -> torch.Tensor:
     """Execute one fully planned, prepared, and scratch-bound FP4 MoE launch."""
     if not isinstance(binding, TPMoEFP4Binding):
         raise TypeError("binding must be a TPMoEFP4Binding")
@@ -14107,6 +14107,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             topk_sum_launch=topk_sum_launch,
             route_pack_launches=binding.route_pack_launches,
             route_block_size_m=binding.route_block_size_m,
+            skip_workspace_zero=skip_workspace_zero,
             intermediate_rotation_scales=(
                 prepared.intermediate_rotations if full_rotation else None
             ),

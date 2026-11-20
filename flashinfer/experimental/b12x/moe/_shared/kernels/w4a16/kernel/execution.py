@@ -593,6 +593,7 @@ def run_w4a16_moe(
     rotation_a_up: torch.Tensor | None = None,
     route_mode: str = "auto",
     route_pack_launches=None,
+    skip_workspace_zero: bool = False,
     stream: cuda.CUstream | None = None,
 ) -> torch.Tensor:
     activation = normalize_moe_activation(activation)
@@ -1006,7 +1007,7 @@ def run_w4a16_moe(
             _w4a16_small_m_direct_launch_flat(*launch_args, launcher=direct_launch)
         return output
 
-    if full_rotation:
+    if full_rotation and not skip_workspace_zero:
         # Cooperative grid barriers live in caller-owned scratch, which can be
         # reused by another capacity between launches. Reset them in the launch
         # stream so warmup and every captured replay start with count zero.
