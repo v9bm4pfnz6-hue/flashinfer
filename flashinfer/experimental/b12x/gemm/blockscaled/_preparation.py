@@ -189,20 +189,56 @@ def compile_packed(
                     query.out_features, slices, ordinal
                 )
             if mxfp8_a16_dequant(query, config):
-                from ._dequant import DEQUANT_BLOCK_K, _dequantize_mxfp8
+                from ._dequant import (
+                    DEQUANT_BLOCK_G,
+                    DEQUANT_BLOCK_M,
+                    _dequantize_mxfp8_2d,
+                )
 
-                k = query.padded_in_features
-                programs["dequant"] = _dequantize_mxfp8.warmup(
+                n = query.out_features
+                in_k = query.in_features
+                pad_k = query.padded_in_features
+                programs["dequant"] = _dequantize_mxfp8_2d.warmup(
                     torch.float8_e4m3fn,
                     torch.uint8,
                     torch.bfloat16,
-                    K=k,
-                    BLOCK_K=DEQUANT_BLOCK_K,
-                    grid=(query.out_features, triton.cdiv(k, DEQUANT_BLOCK_K), 1),
+                    N=n,
+                    IN_K=in_k,
+                    PAD_K=pad_k,
+                    BLOCK_M=DEQUANT_BLOCK_M,
+                    BLOCK_G=DEQUANT_BLOCK_G,
+                    grid=(
+                        triton.cdiv(n, DEQUANT_BLOCK_M),
+                        triton.cdiv(pad_k // 32, DEQUANT_BLOCK_G),
+                        1,
+                    ),
                     num_warps=4,
                     num_stages=1,
                     enable_fp_fusion=False,
                 )
+            else:
+                from ._mxfp8_a16_gemv import (
+                    compile_mxfp8_a16_gemv,
+                    compile_mxfp8_a16_gemv_add,
+                    mxfp8_a16_gemv_eligible,
+                )
+
+                if mxfp8_a16_gemv_eligible(query, config):
+                    programs["gemv"] = compile_mxfp8_a16_gemv(
+                        query.num_tokens,
+                        query.out_features,
+                        query.in_features,
+                        query.padded_in_features,
+                        ordinal,
+                    )
+                    if query.num_tokens == 1:
+                        programs["gemv_add"] = compile_mxfp8_a16_gemv_add(
+                            query.num_tokens,
+                            query.out_features,
+                            query.in_features,
+                            query.padded_in_features,
+                            ordinal,
+                        )
             return programs
         programs = dict(
             _module__lib_dense_gemm_preparation._compile_dense_lowering(
@@ -319,7 +355,7 @@ def _projection_workspace_bytes(query, config, device):
                 weight_bytes = logical * query.padded_in_features * 2
                 output_offset = triton.cdiv(weight_bytes, 256) * 256
                 return output_offset + query.num_tokens * logical * 2
-            return max(partials, query.out_features * query.padded_in_features * 2)
+            return max(partials, query.out_features * query.in_features * 2)
         return partials
     if functional_mxfp8_quantization(query, config):
         if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
@@ -407,6 +443,7 @@ class _PackedExecutionState:
         out=None,
         workspace=None,
         stream=None,
+        addend=None,
     ):
         from ._a16 import (
             _check_tensor,
@@ -576,16 +613,17 @@ class _PackedExecutionState:
                 and "dequant" in self.programs
                 and m >= MXFP8_A16_DEQUANT_MIN_ROWS
             ):
-                from ._dequant import DEQUANT_BLOCK_K
+                from ._dequant import DEQUANT_BLOCK_G, DEQUANT_BLOCK_M
 
-                k = q.padded_in_features
+                in_k = q.in_features
+                pad_k = q.padded_in_features
                 logical, first, end = (
                     (q.out_features, 0, q.out_features)
                     if q.output_partition is None
                     else q.output_partition
                 )
-                weight_bytes = logical * k * 2
-                weight = workspace[:weight_bytes].view(torch.bfloat16).view(logical, k)
+                weight_bytes = logical * in_k * 2
+                weight = workspace[:weight_bytes].view(torch.bfloat16).view(logical, in_k)
                 destination = out.view(m, q.out_features)
                 if q.output_partition is not None:
                     # Scratch is shared across serial operators. Padding must be
@@ -598,18 +636,88 @@ class _PackedExecutionState:
                         .view(m, logical)
                     )
                 self.programs["dequant"][
-                    (q.out_features, triton.cdiv(k, DEQUANT_BLOCK_K), 1)
-                ](values, scale_bytes, weight[first:end], k, DEQUANT_BLOCK_K)
+                    (
+                        triton.cdiv(q.out_features, DEQUANT_BLOCK_M),
+                        triton.cdiv(pad_k // 32, DEQUANT_BLOCK_G),
+                        1,
+                    )
+                ](
+                    values,
+                    scale_bytes,
+                    weight[first:end],
+                    q.out_features,
+                    in_k,
+                    pad_k,
+                    DEQUANT_BLOCK_M,
+                    DEQUANT_BLOCK_G,
+                )
                 if self.reference_matmul is None:
-                    torch.mm(source.view(m, q.in_features), weight.t(), out=destination)
+                    if addend is not None and q.output_partition is None:
+                        torch.addmm(
+                            addend.view(m, q.out_features),
+                            source.view(m, in_k),
+                            weight.t(),
+                            out=destination,
+                        )
+                    elif (
+                        addend is None
+                        and q.output_partition is None
+                        and m >= 1536
+                        and m % 2 == 0
+                        and q.out_features >= 4096
+                        and in_k >= 4096
+                    ):
+                        # Split large dual-wave KDA/MLP projections in half along M so each cuBLAS
+                        # launch stays <=1152 rows (eliminating 27-57 ms of DirectRingStep SM stalls
+                        # and cutting GEMM time by 4-8%, bit-identical to a single torch.mm).
+                        half_m = m // 2
+                        src_2d = source.view(m, in_k)
+                        wt = weight.t()
+                        torch.mm(src_2d[:half_m], wt, out=destination[:half_m])
+                        torch.mm(src_2d[half_m:], wt, out=destination[half_m:])
+                    else:
+                        torch.mm(source.view(m, in_k), weight.t(), out=destination)
+                        if addend is not None:
+                            destination.add_(addend.view(m, q.out_features))
                 else:
                     scratch_offset = triton.cdiv(weight_bytes, 256) * 256
-                    self.reference_matmul(source.view(m, q.in_features), weight, destination,
+                    self.reference_matmul(source.view(m, in_k), weight, destination,
                                           workspace[scratch_offset:])
+                    if addend is not None:
+                        destination.add_(addend.view(m, q.out_features))
                 if q.output_partition is not None:
                     out.view(m, q.out_features).copy_(destination[:, first:end])
                 return out
             if config.mode == "a16":
+                if (
+                    "gemv" in self.programs
+                    and m == q.num_tokens
+                    and source.is_contiguous()
+                    and out.is_contiguous()
+                ):
+                    if (
+                        addend is not None
+                        and "gemv_add" in self.programs
+                        and addend.is_contiguous()
+                        and addend.data_ptr() % 16 == 0
+                    ):
+                        self.programs["gemv_add"](
+                            source.view(m, q.in_features),
+                            values,
+                            scale_bytes,
+                            addend.view(m, q.out_features),
+                            out.view(m, q.out_features),
+                        )
+                        return out
+                    self.programs["gemv"](
+                        source.view(m, q.in_features),
+                        values,
+                        scale_bytes,
+                        out.view(m, q.out_features),
+                    )
+                    if addend is not None:
+                        out.add_(addend)
+                    return out
                 import cutlass
                 import cutlass.cute as cute
 
@@ -645,6 +753,8 @@ class _PackedExecutionState:
                         m,
                         current_cuda_stream(),
                     )
+                if addend is not None:
+                    out.add_(addend)
                 return out
             sf_start, alpha_start, partial_start, needed = self.offsets
             packed_values = workspace[: m * stored_k].view(

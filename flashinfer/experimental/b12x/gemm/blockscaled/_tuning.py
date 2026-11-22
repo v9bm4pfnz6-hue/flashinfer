@@ -413,13 +413,18 @@ def mxfp8_a16_dequant(query, config):
         and config.a16_backend == "auto"
         and query.workspace_form == "provided"
         and query.num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS
-        and query.in_features == query.padded_in_features
+        and query.in_features <= query.padded_in_features
+        and query.in_features % 16 == 0
+        and (
+            query.in_features == query.padded_in_features
+            or (query.output_partition is None and query.reference_rows is None)
+        )
         and (
             query.out_features
             if query.output_partition is None
             else query.output_partition[0]
         )
-        * query.padded_in_features
+        * query.in_features
         * 2
         <= limit
     )

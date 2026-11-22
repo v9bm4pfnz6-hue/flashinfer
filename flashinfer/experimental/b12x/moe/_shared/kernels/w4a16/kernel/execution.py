@@ -879,6 +879,39 @@ def run_w4a16_moe(
     )
     collect_activation_amax = activation_amax is not None
 
+    from b12x.moe._shared.kernels.w4a16.kernel.trellis_decode_mma import (
+        W4A16TrellisDecodeMmaCompileResult,
+        run_trellis_decode_mma,
+    )
+
+    if isinstance(fused_launch, W4A16TrellisDecodeMmaCompileResult):
+        if full_rotation and not skip_workspace_zero:
+            prepared.workspace.zero_()
+        current_stream = current_cuda_stream()
+        stream = current_stream if stream is None else stream
+        assert rotation_a_gate is not None
+        assert suh_gate_table is not None
+        assert svh_table is not None
+        assert intermediate_rotation_scales is not None
+        return run_trellis_decode_mma(
+            a_input=a_input,
+            prepared=prepared,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            intermediate_cache13=intermediate_cache13,
+            intermediate_cache2=intermediate_cache2,
+            packed_route_indices=packed_route_indices,
+            block_expert_ids=block_expert_ids,
+            packed_route_count=packed_route_count,
+            rotation_a_gate=rotation_a_gate,
+            suh_table=suh_gate_table,
+            svh_table=svh_table,
+            rot_scales=intermediate_rotation_scales,
+            output=output,
+            launcher=fused_launch,
+            stream=int(stream),
+        )
+
     route_num_experts = (
         int(expert_map.numel()) if expert_map is not None else int(prepared.num_experts)
     )
@@ -1096,6 +1129,9 @@ def run_w4a16_moe(
         if fused_launch is not None
         else prefill_fused_sum_enabled()
     )
+    _broadcast_svh = bool(
+        full_rotation and svh_table is not None and int(svh_table.numel()) == hidden_size
+    )
     use_prefill_fused_sum = prefill_fused_sum_eligible(
         dtype=element_dtype,
         m=int(fused_launch.size_m) if fused_launch is not None else m,
@@ -1103,6 +1139,8 @@ def run_w4a16_moe(
         weight_layout=weight_layout,
         collect_activation_amax=collect_activation_amax,
         enabled=prefill_fused_sum_requested,
+        intermediate_hadamard=intermediate_hadamard,
+        broadcast_svh=_broadcast_svh,
     )
     use_fused_topk_sum = bool(use_tc_decode or use_prefill_fused_sum)
 
@@ -1738,6 +1776,25 @@ def run_w4a16_moe(
 
     if use_prefill_fused_sum:
         assert prefill_sum_accum is not None
+        if full_rotation:
+            assert svh_table is not None
+            _w4a16_topk_sum_launch_flat(
+                prefill_sum_accum[: m * hidden_size],
+                output,
+                m,
+                topk,
+                hidden_size,
+                element_dtype,
+                int(stream),
+                full_rotation=True,
+                intermediate_hadamard=intermediate_hadamard,
+                num_experts=int(prepared.num_experts),
+                route_expert_ids=topk_ids,
+                svh_table=svh_table,
+                launcher=topk_sum_launch,
+                fused_sum_fp32_input=True,
+            )
+            return output
         output.copy_(prefill_sum_accum[: m * hidden_size].view(m, hidden_size))
         return output
     if use_tc_decode:

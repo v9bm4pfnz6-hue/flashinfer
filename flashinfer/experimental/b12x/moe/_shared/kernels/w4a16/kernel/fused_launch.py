@@ -196,7 +196,7 @@ def compile_w4a16_fused_moe(
             raise ValueError(
                 "rotation_input_dtype must be 'bf16' or 'fp16' for full_rotation"
             )
-        if tc_decode_fused_sum or prefill_fused_sum_fp32:
+        if tc_decode_fused_sum or (prefill_fused_sum_fp32 and not intermediate_hadamard):
             raise ValueError("full_rotation is incompatible with fused route reduction")
         if apply_router_weight_on_input:
             raise ValueError(

@@ -46,6 +46,8 @@ def prefill_fused_sum_eligible(
     weight_layout: str,
     collect_activation_amax: bool,
     enabled: bool | None = None,
+    intermediate_hadamard: bool = False,
+    broadcast_svh: bool = False,
 ) -> bool:
     """Return whether one W4A16 launch may use direct route reduction.
 
@@ -56,6 +58,8 @@ def prefill_fused_sum_eligible(
         weight_layout: Prepared W4A16 weight layout.
         collect_activation_amax: Whether the launch records activation maxima.
         enabled: Frozen feature selection. ``None`` reads the process setting.
+        intermediate_hadamard: Whether full-rotation uses intermediate Hadamard.
+        broadcast_svh: Whether all experts share a single output svh vector.
 
     Returns:
         ``True`` when planning and execution may use the FP32 accumulator.
@@ -63,14 +67,21 @@ def prefill_fused_sum_eligible(
     if enabled is None:
         enabled = prefill_fused_sum_enabled()
     element_dtype = str(dtype).removeprefix("torch.")
-    return bool(
-        enabled
-        and element_dtype in {"bfloat16", "bf16"}
+    plain_ok = (
+        element_dtype in {"bfloat16", "bf16"}
         and int(m) > 8
         and not full_rotation
         and weight_layout in {"packed", "modelopt"}
-        and not collect_activation_amax
     )
+    trellis_rot_ok = (
+        element_dtype in {"float16", "fp16"}
+        and int(m) >= 1024
+        and full_rotation
+        and intermediate_hadamard
+        and broadcast_svh
+        and weight_layout == "trellis_t256"
+    )
+    return bool(enabled and (plain_ok or trellis_rot_ok) and not collect_activation_amax)
 
 
 @dataclass(frozen=True)
@@ -467,6 +478,8 @@ def plan_w4a16_buffers(
     if weight_layout == "modelopt" and int(m) <= 8 and not full_rotation:
         # Native micro decode stores 128-word chunks of paired BF16 values.
         cache2_width = ((intermediate_size + 255) // 256) * 256
+    _trellis_meta = getattr(prepared, "trellis", None)
+    _down_svh = getattr(_trellis_meta, "down_svh", None)
     use_prefill_fused_sum = prefill_fused_sum_eligible(
         dtype=dtype if dtype is not None else "",
         m=m,
@@ -474,6 +487,10 @@ def plan_w4a16_buffers(
         weight_layout=weight_layout,
         collect_activation_amax=collect_activation_amax,
         enabled=prefill_fused_sum,
+        intermediate_hadamard=bool(getattr(prepared, "intermediate_hadamard", False)),
+        broadcast_svh=bool(
+            full_rotation and _down_svh is not None and int(_down_svh.numel()) == hidden_size
+        ),
     )
     return W4A16BufferPlan(
         routed_rows=routed_rows,

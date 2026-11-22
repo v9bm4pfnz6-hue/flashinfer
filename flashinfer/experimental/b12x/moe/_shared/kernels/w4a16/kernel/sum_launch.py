@@ -55,8 +55,10 @@ def compile_w4a16_topk_sum(
     float32_output: bool = False,
     apply_topk_weights: bool | None = None,
     output_dtype: torch.dtype | None = None,
+    fused_sum_fp32_input: bool = False,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
+    fused_sum_fp32_input = bool(fused_sum_fp32_input)
     default_output = (
         torch.float32
         if full_rotation or float32_output
@@ -93,6 +95,7 @@ def compile_w4a16_topk_sum(
         bool(float32_output),
         apply_topk_weights,
         str(output_dtype),
+        fused_sum_fp32_input,
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
@@ -105,7 +108,12 @@ def compile_w4a16_topk_sum(
             cached,
         )
 
-    fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fc2_fake = make_ptr(
+        cutlass.Float32 if fused_sum_fp32_input else cutlass_dtype,
+        16,
+        cute.AddressSpace.gmem,
+        assumed_align=16,
+    )
     # Typed caller outputs may be contiguous slices with only element alignment.
     output_alignment = 2 if full_rotation and output_dtype != torch.float32 else 16
     output_fake = make_ptr(
@@ -137,6 +145,7 @@ def compile_w4a16_topk_sum(
         broadcast_svh=broadcast_svh,
         float32_output=float32_output,
         apply_topk_weights=apply_topk_weights,
+        fused_sum_fp32_input=fused_sum_fp32_input,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -155,7 +164,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            5,
+            6 if fused_sum_fp32_input else 5,
             cache_key,
         ),
     )
@@ -173,6 +182,7 @@ def compile_w4a16_topk_sum(
         broadcast_svh=bool(broadcast_svh),
         apply_topk_weights=apply_topk_weights,
         output_dtype=output_dtype,
+        fused_sum_fp32_input=fused_sum_fp32_input,
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -196,9 +206,11 @@ def _w4a16_topk_sum_launch_flat(
     expert_map: torch.Tensor | None = None,
     svh_table: torch.Tensor | None = None,
     launcher: W4A16TopKSumCompileResult | None = None,
+    fused_sum_fp32_input: bool = False,
 ) -> None:
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
+    fused_sum_fp32_input = bool(fused_sum_fp32_input)
     route_ids_dtype = (
         torch.int32 if route_expert_ids is None else route_expert_ids.dtype
     )
@@ -244,6 +256,7 @@ def _w4a16_topk_sum_launch_flat(
         broadcast_svh=broadcast_svh,
         float32_output=output.dtype == torch.float32,
         output_dtype=output.dtype if full_rotation else None,
+        fused_sum_fp32_input=fused_sum_fp32_input,
     )
     # Disabled metadata operands still require their pointer type's alignment.
     # Route storage is aligned even when the caller's typed output is a slice.
@@ -260,7 +273,7 @@ def _w4a16_topk_sum_launch_flat(
     route_align = 4 if route_ids_dtype == torch.int32 else 8
     sum_kernel.compiled(
         make_ptr(
-            _cutlass_element_dtype(element_dtype),
+            cutlass.Float32 if fused_sum_fp32_input else _cutlass_element_dtype(element_dtype),
             fc2_out.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,

@@ -28,6 +28,7 @@ class W4A16TopKSumKernel:
         broadcast_svh: bool = False,
         float32_output: bool = False,
         apply_topk_weights: bool = False,
+        fused_sum_fp32_input: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -38,6 +39,7 @@ class W4A16TopKSumKernel:
         # Plain path: multiply each route by its FP32 router weight (FC2 then
         # stores unweighted outputs; see _FP32_TOPK_WEIGHTS).
         self.apply_topk_weights = bool(apply_topk_weights)
+        self.fused_sum_fp32_input = bool(fused_sum_fp32_input)
         self.topk = int(topk)
         self.hidden_size = int(hidden_size)
         self.element_dtype = element_dtype
@@ -51,6 +53,12 @@ class W4A16TopKSumKernel:
         # zero expert stride.
         self.broadcast_svh = bool(broadcast_svh)
         self.float32_output = bool(float32_output)
+        if self.fused_sum_fp32_input and not (
+            self.full_rotation and self.intermediate_hadamard and self.broadcast_svh
+        ):
+            raise ValueError(
+                "fused_sum_fp32_input requires full_rotation, intermediate_hadamard, and broadcast_svh"
+            )
         if self.use_expert_map:
             if self.route_num_experts <= 0:
                 raise ValueError("expert-map top-k sum requires route_num_experts > 0")
@@ -74,8 +82,8 @@ class W4A16TopKSumKernel:
                 raise ValueError(
                     "intermediate-Hadamard top-k sum requires hidden_size % 512 == 0"
                 )
-        self.route_warps = 8
-        self.cta_threads = 256
+        self.route_warps = 4 if self.fused_sum_fp32_input else 8
+        self.cta_threads = 128 if self.fused_sum_fp32_input else 256
 
     @cute.jit
     def _cast_elem(self, x: cutlass.Float32):
@@ -99,11 +107,14 @@ class W4A16TopKSumKernel:
         active_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
+        fc2_len = (
+            active_m * Int32(self.hidden_size)
+            if cutlass.const_expr(self.fused_sum_fp32_input)
+            else active_m * Int32(self.topk * self.hidden_size)
+        )
         fc2_flat = cute.make_tensor(
             fc2_ptr,
-            layout=cute.make_layout(
-                (active_m * Int32(self.topk * self.hidden_size),), stride=(1,)
-            ),
+            layout=cute.make_layout((fc2_len,), stride=(1,)),
         )
         output_flat = cute.make_tensor(
             output_ptr,
@@ -176,6 +187,57 @@ class W4A16TopKSumKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(
+            self.fused_sum_fp32_input and self.intermediate_hadamard and self.broadcast_svh
+        ):
+            # Routes were already reduced in FP32 by FC2 (red.add.v4.f32 into [M, H]).
+            # All 4 warps (128 threads) cooperatively finalize one 512-col slab:
+            # H128 -> *svh -> H128 -> H4 -> output_dtype.
+            tid = Int32(tidx)
+            lane = tid & Int32(31)
+            warp = tid >> Int32(5)
+            unit = Int32(bidx)
+            nblk = Int32(self.hidden_size // 512)
+            total_units = active_m * nblk
+            if unit < total_units:
+                token = unit // nblk
+                blk = unit - token * nblk
+                block_col = blk * Int32(512)
+                col0 = block_col + warp * Int32(128) + lane * Int32(4)
+                reduced_ptr = cute.arch.alloc_smem(cutlass.Float32, 512)
+                reduced = cute.make_tensor(reduced_ptr, cute.make_layout(512))
+
+                base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
+                acc0 = fc2_flat[base + Int64(0)].to(cutlass.Float32)
+                acc1 = fc2_flat[base + Int64(1)].to(cutlass.Float32)
+                acc2 = fc2_flat[base + Int64(2)].to(cutlass.Float32)
+                acc3 = fc2_flat[base + Int64(3)].to(cutlass.Float32)
+                acc0, acc1, acc2, acc3 = self._had128_quad(acc0, acc1, acc2, acc3, lane)
+                acc0 *= svh_flat[col0 + Int32(0)].to(cutlass.Float32)
+                acc1 *= svh_flat[col0 + Int32(1)].to(cutlass.Float32)
+                acc2 *= svh_flat[col0 + Int32(2)].to(cutlass.Float32)
+                acc3 *= svh_flat[col0 + Int32(3)].to(cutlass.Float32)
+                acc0, acc1, acc2, acc3 = self._had128_quad(acc0, acc1, acc2, acc3, lane)
+                reduced_base = warp * Int32(128) + lane * Int32(4)
+                reduced[reduced_base + Int32(0)] = acc0
+                reduced[reduced_base + Int32(1)] = acc1
+                reduced[reduced_base + Int32(2)] = acc2
+                reduced[reduced_base + Int32(3)] = acc3
+                cute.arch.sync_threads()
+
+                # All 128 threads write 4 outputs each (coalesced across the 128-col slab).
+                o0, o1, o2, o3 = self._had4_normalized(
+                    reduced[tid + Int32(0)],
+                    reduced[tid + Int32(128)],
+                    reduced[tid + Int32(256)],
+                    reduced[tid + Int32(384)],
+                )
+                out_base = Int64(token) * Int64(self.hidden_size) + Int64(block_col + tid)
+                output_flat[out_base + Int64(0)] = o0.to(output_flat.element_type)
+                output_flat[out_base + Int64(128)] = o1.to(output_flat.element_type)
+                output_flat[out_base + Int64(256)] = o2.to(output_flat.element_type)
+                output_flat[out_base + Int64(384)] = o3.to(output_flat.element_type)
+            return
         if cutlass.const_expr(self.intermediate_hadamard and self.broadcast_svh):
             # The output scale is shared by every expert.  Linearity therefore
             # permits route reduction before the ordinary H128 cancellation:

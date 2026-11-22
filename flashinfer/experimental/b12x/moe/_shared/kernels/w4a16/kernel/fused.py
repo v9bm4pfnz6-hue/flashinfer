@@ -161,8 +161,13 @@ class W4A16FusedMoeKernel:
             raise ValueError("tc_decode_fused_sum requires direct_topk_routes")
         if self.tc_decode_fused_sum and element_dtype != "bf16":
             raise ValueError("tc_decode_fused_sum currently requires bf16 activations")
-        if self.prefill_fused_sum_fp32 and element_dtype != "bf16":
-            raise ValueError("prefill_fused_sum_fp32 requires bf16 activations")
+        if self.prefill_fused_sum_fp32 and not (
+            element_dtype == "bf16"
+            or (full_rotation and intermediate_hadamard and element_dtype == "fp16")
+        ):
+            raise ValueError(
+                "prefill_fused_sum_fp32 requires bf16 activations or full-rotation intermediate-Hadamard fp16"
+            )
         if self.prefill_fused_sum_fp32 and int(size_m) <= _TC_DECODE_MAX_M:
             raise ValueError(
                 "prefill_fused_sum_fp32 requires a token capacity above the decode range"
@@ -327,7 +332,9 @@ class W4A16FusedMoeKernel:
                 raise ValueError("full_rotation requires fp16 GEMM operands")
             if self.rotation_input_dtype not in {"bf16", "fp16"}:
                 raise ValueError("full_rotation input dtype must be 'bf16' or 'fp16'")
-            if self.tc_decode_fused_sum or self.prefill_fused_sum_fp32:
+            if self.tc_decode_fused_sum or (
+                self.prefill_fused_sum_fp32 and not self.intermediate_hadamard
+            ):
                 raise ValueError(
                     "full_rotation is incompatible with fused route reduction"
                 )
@@ -507,7 +514,7 @@ class W4A16FusedMoeKernel:
             )
         self.trellis_direct_lut = direct_eligible and (
             trellis_decode_table == "full"
-            or (trellis_decode_table == "auto" and compact_smem and size_m <= 16)
+            or (trellis_decode_table == "auto" and compact_smem and size_m < 128)
         )
         self.fc1.trellis_direct_lut = self.trellis_direct_lut
         self.fc2.trellis_direct_lut = self.trellis_direct_lut
@@ -559,7 +566,7 @@ class W4A16FusedMoeKernel:
             and not self.prefill_fused_sum_fp32
         )
         self.route_pack_hist = route_pack_mode == "2" and self.cta_threads == 256
-        self.route_pack_max_routes = 256 if self.route_pack_hist else 128
+        self.route_pack_max_routes = 512 if self.route_pack_hist else 128
         self.lut_e4m3_smem_off = 0
         if self.lut_e4m3_smem:
             self.lut_e4m3_smem_off = (self.shared_words * 4 + 15) // 16 * 16
@@ -1772,7 +1779,7 @@ class W4A16FusedMoeKernel:
         grid_x: Int32,
         active_m: cutlass.Int32,
     ):
-        """Pack <= 256 routes (one per thread of the last CTA) by expert with a
+        """Pack <= 512 routes (up to two per thread of the last CTA) by expert with a
         shared-memory histogram (<= 1024 experts): rank = smem atomic count
         taken one token at a time (route-index order inside an expert, like
         the mode-1 packer), block offsets =
@@ -1789,20 +1796,33 @@ class W4A16FusedMoeKernel:
             for i in cutlass.range_constexpr(4):
                 st_shared_i32(hist + (tid + Int32(256 * i)) * Int32(4), Int32(0))
             cute.arch.barrier(barrier_id=1, number_of_threads=256)
-            x = Int32(-1)
+            x0 = Int32(-1)
             if tid < numel:
-                x = route_ids_flat[tid].to(Int32)
-                if x < Int32(0) or x >= weight_num_experts:
-                    x = Int32(-1)
+                x0 = route_ids_flat[tid].to(Int32)
+                if x0 < Int32(0) or x0 >= weight_num_experts:
+                    x0 = Int32(-1)
+            tid1 = tid + Int32(256)
+            x1 = Int32(-1)
+            if tid1 < numel:
+                x1 = route_ids_flat[tid1].to(Int32)
+                if x1 < Int32(0) or x1 >= weight_num_experts:
+                    x1 = Int32(-1)
             # Token-sequential ranks: a token's top-k ids are distinct, so
             # ranking one token per step makes the order inside an expert the
             # route-index order (deterministic, same as the mode-1 packer).
-            rank = Int32(0)
-            my_token = tid // Int32(self.top_k)
+            rank0 = Int32(0)
+            rank1 = Int32(0)
+            my_token0 = tid // Int32(self.top_k)
+            my_token1 = tid1 // Int32(self.top_k)
             for t in cutlass.range_constexpr(256 // self.top_k):
                 if Int32(t) * Int32(self.top_k) < numel:
-                    if my_token == Int32(t) and x >= Int32(0):
-                        rank = atomic_add_shared_i32(hist + x * Int32(4), Int32(1))
+                    if my_token0 == Int32(t) and x0 >= Int32(0):
+                        rank0 = atomic_add_shared_i32(hist + x0 * Int32(4), Int32(1))
+                    cute.arch.barrier(barrier_id=1, number_of_threads=256)
+            for t in cutlass.range_constexpr(256 // self.top_k, 512 // self.top_k):
+                if Int32(t) * Int32(self.top_k) < numel:
+                    if my_token1 == Int32(t) and x1 >= Int32(0):
+                        rank1 = atomic_add_shared_i32(hist + x1 * Int32(4), Int32(1))
                     cute.arch.barrier(barrier_id=1, number_of_threads=256)
             v = cute.make_rmem_tensor((4,), Int32)
             run = Int32(0)
@@ -1830,18 +1850,31 @@ class W4A16FusedMoeKernel:
                 st_shared_i32(pref + (tid * Int32(4) + Int32(i)) * Int32(4), base)
                 base += v[i]
             cute.arch.barrier(barrier_id=1, number_of_threads=256)
-            if x >= Int32(0):
-                cnt = ld_shared_i32(hist + x * Int32(4))
-                before = ld_shared_i32(pref + x * Int32(4)) * Int32(bs)
-                pos = before + rank
-                packed_route_indices[pos] = tid
-                if rank % Int32(bs) == Int32(0):
-                    block_expert_ids[pos // Int32(bs)] = x
-                if rank == cnt - Int32(1):
-                    seg_end = before + (cnt + Int32(bs - 1)) // Int32(bs) * Int32(bs)
+            if x0 >= Int32(0):
+                cnt0 = ld_shared_i32(hist + x0 * Int32(4))
+                before0 = ld_shared_i32(pref + x0 * Int32(4)) * Int32(bs)
+                pos0 = before0 + rank0
+                packed_route_indices[pos0] = tid
+                if rank0 % Int32(bs) == Int32(0):
+                    block_expert_ids[pos0 // Int32(bs)] = x0
+                if rank0 == cnt0 - Int32(1):
+                    seg_end0 = before0 + (cnt0 + Int32(bs - 1)) // Int32(bs) * Int32(bs)
                     for s in cutlass.range_constexpr(bs - 1):
-                        q = before + cnt + Int32(s)
-                        if q < seg_end:
+                        q = before0 + cnt0 + Int32(s)
+                        if q < seg_end0:
+                            packed_route_indices[q] = numel
+            if x1 >= Int32(0):
+                cnt1 = ld_shared_i32(hist + x1 * Int32(4))
+                before1 = ld_shared_i32(pref + x1 * Int32(4)) * Int32(bs)
+                pos1 = before1 + rank1
+                packed_route_indices[pos1] = tid1
+                if rank1 % Int32(bs) == Int32(0):
+                    block_expert_ids[pos1 // Int32(bs)] = x1
+                if rank1 == cnt1 - Int32(1):
+                    seg_end1 = before1 + (cnt1 + Int32(bs - 1)) // Int32(bs) * Int32(bs)
+                    for s in cutlass.range_constexpr(bs - 1):
+                        q = before1 + cnt1 + Int32(s)
+                        if q < seg_end1:
                             packed_route_indices[q] = numel
             if tid == Int32(0):
                 packed_route_count[Int32(0)] = heads_total * Int32(bs)

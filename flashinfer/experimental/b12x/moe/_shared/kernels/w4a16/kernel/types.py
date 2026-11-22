@@ -53,6 +53,7 @@ class W4A16TopKSumCompileResult:
     broadcast_svh: bool = False
     apply_topk_weights: bool = False
     output_dtype: torch.dtype | None = None
+    fused_sum_fp32_input: bool = False
 
 
 # B12X_TRELLIS_FLOW_FLAGS: kernel_workspace extension after the 4*sms+2

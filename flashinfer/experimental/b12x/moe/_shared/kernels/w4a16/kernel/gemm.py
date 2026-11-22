@@ -447,7 +447,9 @@ class W4A16GemmKernel:
             raise ValueError("route_major_a requires the exact dual-A FC1 path")
         self.fused_topk_sum = bool(fused_topk_sum)
         self.fused_sum_fp32 = bool(fused_sum_fp32)
-        self.fused_sum_router_weights_fp32 = bool(fused_sum_fp32 and _FP32_TOPK_WEIGHTS)
+        self.fused_sum_router_weights_fp32 = bool(
+            fused_sum_fp32 and (_FP32_TOPK_WEIGHTS or self.is_fp16)
+        )
         self.fused_sum_topk = int(fused_sum_topk)
         # Whole-tile persistent scheduling: every mn-tile is computed by one
         # CTA over the full K (grid-strided waves, ragged last wave), skipping

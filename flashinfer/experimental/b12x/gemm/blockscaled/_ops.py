@@ -22,6 +22,7 @@ def _execute(
     plan_handle,
     required_mode,
     expected_m=None,
+    addend=None,
 ):
     declaration = plan_from_handle(plan_handle) if plan_handle else None
     if declaration is None:
@@ -71,6 +72,7 @@ def _execute(
         workspace=workspace,
         out=out,
         stream=stream,
+        addend=addend,
     )
 
 
@@ -291,6 +293,72 @@ def _out_workspace_fake(
     )
 
 
+@torch.library.custom_op(
+    "b12x::blockscaled_bf16_add_out_workspace", mutates_args=("out", "workspace")
+)
+def _add_out_workspace(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    addend: torch.Tensor,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> None:
+    _execute(
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        workspace,
+        out,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+        addend=addend,
+    )
+
+
+@_add_out_workspace.register_fake
+def _add_out_workspace_fake(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    addend: torch.Tensor,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> None:
+    del (
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        out,
+        workspace,
+        addend,
+        global_scale_kind,
+        stream,
+        plan_handle,
+    )
+
+
 def linear(
     source,
     values,
@@ -305,6 +373,7 @@ def linear(
     stream=None,
     required_mode="any",
     expected_m=None,
+    addend=None,
 ):
     if scales.dtype == torch.float8_e8m0fnu:
         scales = scales.view(torch.uint8)
@@ -313,21 +382,39 @@ def linear(
     handle = 0 if plan is None else plan.handle
     if out is None:
         if workspace is None:
-            return torch.ops.b12x.blockscaled_bf16(
+            res = torch.ops.b12x.blockscaled_bf16(
                 *args, global_scale_kind, stream_int, handle, required_mode, expected_m
             )
-        return torch.ops.b12x.blockscaled_bf16_workspace(
+        else:
+            res = torch.ops.b12x.blockscaled_bf16_workspace(
+                *args,
+                workspace,
+                global_scale_kind,
+                stream_int,
+                handle,
+                required_mode,
+                expected_m,
+            )
+        if addend is not None:
+            res.add_(addend)
+        return res
+    if workspace is None:
+        torch.ops.b12x.blockscaled_bf16_out(
+            *args, out, global_scale_kind, stream_int, handle, required_mode, expected_m
+        )
+        if addend is not None:
+            out.add_(addend)
+    elif addend is not None:
+        torch.ops.b12x.blockscaled_bf16_add_out_workspace(
             *args,
+            out,
             workspace,
+            addend,
             global_scale_kind,
             stream_int,
             handle,
             required_mode,
             expected_m,
-        )
-    if workspace is None:
-        torch.ops.b12x.blockscaled_bf16_out(
-            *args, out, global_scale_kind, stream_int, handle, required_mode, expected_m
         )
     else:
         torch.ops.b12x.blockscaled_bf16_out_workspace(

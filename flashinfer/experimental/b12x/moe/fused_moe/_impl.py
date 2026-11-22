@@ -1183,13 +1183,49 @@ class TPMoEScratchPlan:
                 ),
                 default=None,
             )
-            fused_launch = next(
-                (
-                    launch
-                    for count, launch in self._prewarmed_fused_launches
-                    if count == capacity and launch.broadcast_suh == broadcast_suh
-                ),
-                None,
+            cache13_bytes = (
+                tensors["intermediate_cache13"].numel()
+                * tensors["intermediate_cache13"].element_size()
+            )
+            mma_fc1_bytes = tokens * self.caps.num_topk * 2 * self.caps.n * 4
+            mma_need_bytes = ((mma_fc1_bytes + 255) // 256) * 256 + tokens * self.caps.k * 4
+            decode_mma_ok = bool(
+                capacity == tokens
+                and a.dtype == torch.bfloat16
+                and output is not None
+                and output.dtype == torch.bfloat16
+                and topk_ids.dtype == torch.int32
+                and broadcast_suh
+                and broadcast_svh
+                and route_expert_map is None
+                and output_expert_map is None
+                and not self.caps.collect_activation_amax
+                and cache13_bytes >= mma_need_bytes
+            )
+            fused_launch = None
+            if decode_mma_ok:
+                fused_launch = next(
+                    (
+                        launch
+                        for count, launch in self._prewarmed_fused_launches
+                        if count == capacity
+                        and getattr(launch, "trellis_decode_mma", False)
+                    ),
+                    None,
+                )
+            if fused_launch is None:
+                fused_launch = next(
+                    (
+                        launch
+                        for count, launch in self._prewarmed_fused_launches
+                        if count == capacity
+                        and not getattr(launch, "trellis_decode_mma", False)
+                        and launch.broadcast_suh == broadcast_suh
+                    ),
+                    None,
+                )
+            want_fused_sum_input = bool(
+                getattr(fused_launch, "prefill_fused_sum_fp32", False)
             )
             topk_sum_launch = next(
                 (
@@ -1199,6 +1235,8 @@ class TPMoEScratchPlan:
                     and mapped
                     == (output_expert_map is not None or route_expert_map is not None)
                     and launch.broadcast_svh == broadcast_svh
+                    and bool(getattr(launch, "fused_sum_fp32_input", False))
+                    == want_fused_sum_input
                     and launch.output_dtype
                     == (
                         a.dtype
@@ -1212,7 +1250,9 @@ class TPMoEScratchPlan:
                 raise RuntimeError(
                     f"W4A16 token count {tokens} exceeds the retained launch capacity"
                 )
-            if topk_sum_launch is None:
+            if topk_sum_launch is None and not getattr(
+                fused_launch, "trellis_decode_mma", False
+            ):
                 raise RuntimeError(
                     "W4A16 route-id/map specialization was not materialized"
                 )
@@ -3821,12 +3861,14 @@ def _plan_core_workspace(
             )
         cache_dtype = torch.float16 if full_rotation else dtype
         use_prefill_fused_sum = prefill_fused_sum_eligible(
-            dtype=dtype,
+            dtype=cache_dtype,
             m=token_capacity,
             full_rotation=full_rotation,
             weight_layout=weight_layout,
             collect_activation_amax=collect_activation_amax,
             enabled=w4a16_prefill_fused_sum,
+            intermediate_hadamard=intermediate_hadamard,
+            broadcast_svh=(trellis_input_scale_rows == 1) if full_rotation else False,
         )
         intermediate_cache13_elements = (
             max(
@@ -8096,7 +8138,10 @@ def _validate_frozen_w4a16_launch(
         )
     fused_reduces_routes = bool(
         getattr(fused, "tc_decode_fused_sum", False)
-        or getattr(fused, "prefill_fused_sum_fp32", False)
+        or (
+            getattr(fused, "prefill_fused_sum_fp32", False)
+            and not workspace.full_rotation
+        )
     )
     has_topk_sum = any(
         key[0] == planned_capacity for key in workspace.planned_topk_sum_launches
@@ -8199,7 +8244,10 @@ def _w4a16_preplanned_launches(
     )
     if fused is not None and bool(
         getattr(fused, "tc_decode_fused_sum", False)
-        or getattr(fused, "prefill_fused_sum_fp32", False)
+        or (
+            getattr(fused, "prefill_fused_sum_fp32", False)
+            and not workspace.full_rotation
+        )
     ):
         return fused, None
     topk_sum_key = (planned_capacity, route_ids_dtype, sum_uses_expert_map)
@@ -8745,6 +8793,11 @@ def _plan_full_rotation_w4a16_launches(
                 weight_layout=weight_layout,
                 scale_format=scale_format,
                 w13_layout=w13_layout,
+                prefill_fused_sum_fp32=bool(
+                    core_plan.prefill_fused_sum_fp32
+                    and token_count >= 128
+                    and broadcast_suh
+                ),
                 trellis_bits=core_plan.trellis_bits,
                 trellis_codebook=core_plan.trellis_codebook or LUT_E4M3,
                 trellis_decode_table=launch_table,
@@ -8759,15 +8812,54 @@ def _plan_full_rotation_w4a16_launches(
                 broadcast_suh=broadcast_suh,
             )
 
-        fused_launches = tuple(
+        from b12x.moe._shared.kernels.w4a16.kernel.trellis_decode_mma import (
+            compile_trellis_decode_mma,
+            trellis_decode_mma_eligible,
+        )
+
+        broadcast_suh_opts = (
+            (False, True)
+            if caps.trellis_input_scale_rows is None
+            else (caps.trellis_input_scale_rows == 1,)
+        )
+        fused_list: list[tuple[int, object]] = [
             (token_count, compile_fused(token_count, broadcast_suh))
             for token_count in fused_token_counts
-            for broadcast_suh in (
-                (False, True)
-                if caps.trellis_input_scale_rows is None
-                else (caps.trellis_input_scale_rows == 1,)
-            )
-        )
+            for broadcast_suh in broadcast_suh_opts
+        ]
+        if True in broadcast_suh_opts:
+            for token_count in fused_token_counts:
+                if trellis_decode_mma_eligible(
+                    m=token_count,
+                    hidden_size=core_plan.k,
+                    intermediate_size=core_plan.n,
+                    num_experts=core_plan.weight_E,
+                    top_k=core_plan.num_topk,
+                    activation=core_plan.activation,
+                    trellis_bits=core_plan.trellis_bits,
+                    trellis_codebook=core_plan.trellis_codebook or LUT_E4M3,
+                    full_rotation=True,
+                    intermediate_hadamard=core_plan.intermediate_hadamard,
+                    rotation_input_dtype=rotation_input_dtype,
+                    apply_router_weight_on_input=caps.apply_router_weight_on_input,
+                    collect_activation_amax=caps.collect_activation_amax,
+                    max_shared_mem=max_shared_mem,
+                ):
+                    fused_list.append(
+                        (
+                            token_count,
+                            compile_trellis_decode_mma(
+                                size_m=token_count,
+                                hidden_size=core_plan.k,
+                                intermediate_size=core_plan.n,
+                                num_experts=core_plan.weight_E,
+                                top_k=core_plan.num_topk,
+                                sms=sms,
+                                max_shared_mem=max_shared_mem,
+                            ),
+                        )
+                    )
+        fused_launches = tuple(fused_list)
         topk_sum_launches = tuple(
             (
                 ids_dtype,
@@ -8785,6 +8877,11 @@ def _plan_full_rotation_w4a16_launches(
                     use_expert_map=mapped,
                     broadcast_svh=broadcast_svh,
                     output_dtype=output_dtype,
+                    fused_sum_fp32_input=bool(
+                        core_plan.prefill_fused_sum_fp32
+                        and capacity_tokens >= 128
+                        and broadcast_svh
+                    ),
                 ),
             )
             for ids_dtype in (torch.int32, torch.int64)
@@ -9531,6 +9628,8 @@ def _prewarm_w4a16_planned_launches(
                 weight_layout=weight_layout,
                 collect_activation_amax=collect_activation_amax,
                 enabled=prefill_fused_sum,
+                intermediate_hadamard=workspace.intermediate_hadamard,
+                broadcast_svh=full_rotation,
             )
             # Rotation-table row count belongs to the prepared artifact, which
             # is not bound until after the workspace is frozen. Resolve both
@@ -9563,7 +9662,11 @@ def _prewarm_w4a16_planned_launches(
                             weight_layout=weight_layout,
                             scale_format=scale_format,
                             w13_layout=w13_layout,
-                            prefill_fused_sum_fp32=build_prefill_fused_sum,
+                            prefill_fused_sum_fp32=(
+                                bool(build_prefill_fused_sum and broadcast_suh)
+                                if full_rotation
+                                else build_prefill_fused_sum
+                            ),
                             collect_activation_amax=collect_activation_amax,
                             trellis_bits=workspace.trellis_bits,
                             trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
@@ -9604,6 +9707,9 @@ def _prewarm_w4a16_planned_launches(
                                 route_ids_dtype=ids_dtype,
                                 use_expert_map=mapped,
                                 broadcast_svh=broadcast_svh,
+                                fused_sum_fp32_input=bool(
+                                    build_prefill_fused_sum and broadcast_svh
+                                ),
                             )
                             if not broadcast_svh:
                                 topk_sum_launches[(token_count, ids_dtype, mapped)] = (
