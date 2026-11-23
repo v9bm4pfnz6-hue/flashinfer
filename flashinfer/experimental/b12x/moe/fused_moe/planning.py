@@ -450,6 +450,7 @@ def prepare_weights(
     device: torch.device | str | None = None,
     staging: TrellisStaging | None = None,
     scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+    allocate=None,
 ) -> PreparedExperts:
     """Materialize the in-memory representation selected by ``plan_weights``.
 
