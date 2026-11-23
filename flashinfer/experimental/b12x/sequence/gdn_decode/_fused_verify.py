@@ -1,6 +1,6 @@
 """One-launch KDA speculative verification: short convolution + recovery verify + gated RMSNorm.
 
-The production verify path launches three kernels per KDA layer: the speculative short
+The unfused verify path launches three kernels per KDA layer: the speculative short
 convolution (Triton), the CuTe recovery verification, and the Triton gated RMSNorm. This
 module runs all three in one launch of 4- or 8-CTA clusters, one cluster per (request, value
 head), one CTA per 32- or 16-row value tile, exactly the geometry of the verification kernel.
@@ -103,7 +103,9 @@ def _st_cluster(smem_ptr, rank, value, *, loc=None, ip=None):
 
 def _sigmoid_triton(x):
     """``1 / (1 + exp(-x))`` as Triton lowers it (mul by -log2 e, ex2.approx, div.full)."""
-    return _div_full(Float32(1.0), _addrn(_ex2(_mul(x, Float32(_LOG2E_NEG))), Float32(1.0)))
+    return _div_full(
+        Float32(1.0), _addrn(_ex2(_mul(x, Float32(_LOG2E_NEG))), Float32(1.0))
+    )
 
 
 class _FusedVerify:
@@ -165,11 +167,40 @@ class _FusedVerify:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            x, conv_weight, conv_slots, fresh, accepted, conv_state, gate, beta, a_log, bias, state,
-            starts, indices, live_seqs, live_tokens, output, z, norm_weight, corrections, kg,
-            conv_slot_stride, index_stride, state_stride, correction_stride, kg_stride,
-            beta_row_stride, beta_head_stride, z_row_stride, z_head_stride,
-            capacity, token_capacity, scale, lower, eps,
+            x,
+            conv_weight,
+            conv_slots,
+            fresh,
+            accepted,
+            conv_state,
+            gate,
+            beta,
+            a_log,
+            bias,
+            state,
+            starts,
+            indices,
+            live_seqs,
+            live_tokens,
+            output,
+            z,
+            norm_weight,
+            corrections,
+            kg,
+            conv_slot_stride,
+            index_stride,
+            state_stride,
+            correction_stride,
+            kg_stride,
+            beta_row_stride,
+            beta_head_stride,
+            z_row_stride,
+            z_head_stride,
+            capacity,
+            token_capacity,
+            scale,
+            lower,
+            eps,
         ).launch(
             grid=(self.tiles, capacity * self.heads, 1),
             block=(self.block_v * 8, 1, 1),
@@ -247,10 +278,17 @@ class _FusedVerify:
             cute.make_layout((self.window, 128), stride=(128, 1)),
             byte_alignment=16,
         )
-        inverse_rms = smem.allocate_tensor(Float32, cute.make_layout((self.window,)), byte_alignment=16)
+        inverse_rms = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+        inv_beta = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
 
         # Rows past the live tokens: the norm kernel's zero fill, done once by request 0's clusters.
-        bounded_tokens = cutlass.max(Int32(0), cutlass.min(Int32(live_tokens[0]), token_capacity))
+        bounded_tokens = cutlass.max(
+            Int32(0), cutlass.min(Int32(live_tokens[0]), token_capacity)
+        )
         if request == 0:
             token = bounded_tokens + tid // self.block_v
             while token < token_capacity:
@@ -269,7 +307,50 @@ class _FusedVerify:
             end = Int32(starts[request + 1])
             count = end - start
             # Peers' shared memory may be written only once every CTA of the cluster runs.
+            # Overlap independent hoisted inv_beta + gate decay exp with cluster_wait.
             cute.arch.cluster_arrive_relaxed()
+            source = Int64(indices[request.to(Int64) * index_stride])
+            a = cute.math.exp(Float32(a_log[head]), fastmath=False)
+            if source != self.null:
+                if tid < self.window and tid < count:
+                    token = Int64(start + tid)
+                    bv = Float32(
+                        beta[
+                            token * beta_row_stride
+                            + head.to(Int64) * beta_head_stride
+                        ]
+                    )
+                    inv_beta[tid] = Float32(1.0) + cute.math.exp(-bv, fastmath=False)
+                for step in cutlass.range_constexpr(
+                    (self.window * 128 + threads - 1) // threads
+                ):
+                    index = tid + step * threads
+                    pos = index // 128
+                    column = index % 128
+                    if index < self.window * 128 and pos < count:
+                        token = Int64(start + pos)
+                        raw = Float32(
+                            gate[
+                                token * self.strides[1]
+                                + head.to(Int64) * self.strides[2]
+                                + column.to(Int64)
+                            ]
+                        )
+                        biased = raw + Float32(
+                            bias[head.to(Int64) * self.strides[5] + column.to(Int64)]
+                        )
+                        activated = lower / (
+                            1.0 + cute.math.exp(-a * biased, fastmath=False)
+                        )
+                        vectors[2, pos, column] = cute.math.exp(
+                            activated, fastmath=False
+                        )
+                        if tile == 0:
+                            kg_base = (
+                                source * kg_stride
+                                + (head.to(Int64) * self.window + Int64(pos)) * 256
+                            )
+                            kg[kg_base + 128 + column.to(Int64)] = BFloat16(raw)
             cute.arch.cluster_wait()
 
             # ---- 1. speculative short convolution of this CTA's 3 x block_v channels ----
@@ -280,14 +361,23 @@ class _FusedVerify:
                 slot = Int64(conv_slots[request])
                 fresh_value = Int32(fresh[request])
                 rollback = cutlass.min(Int32(accepted[request]) - 1, Int32(self.spec))
-                state_base = slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                state_base = (
+                    slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                )
                 history = cute.make_rmem_tensor((self.history,), Float32)
                 for position in cutlass.range_constexpr(self.history):
                     history[position] = Float32(0.0)
                     source_position = Int32(position) + rollback
-                    if slot >= 0 and fresh_value == 0 and source_position < self.capacity_positions:
+                    if (
+                        slot >= 0
+                        and fresh_value == 0
+                        and source_position < self.capacity_positions
+                    ):
                         history[position] = Float32(
-                            conv_state[state_base + Int64(source_position) * self.position_stride]
+                            conv_state[
+                                state_base
+                                + Int64(source_position) * self.position_stride
+                            ]
                         )
                 query = cute.make_rmem_tensor((self.nq,), Float32)
                 for relative in cutlass.range_constexpr(self.nq):
@@ -298,28 +388,42 @@ class _FusedVerify:
                         )
                 weights = cute.make_rmem_tensor((self.kernel_size,), Float32)
                 for tap in cutlass.range_constexpr(self.kernel_size):
-                    weights[tap] = Float32(conv_weight[Int64(channel) * self.kernel_size + tap])
+                    weights[tap] = Float32(
+                        conv_weight[Int64(channel) * self.kernel_size + tap]
+                    )
                 for relative in cutlass.range_constexpr(self.nq):
-                  if relative < count:
-                    accumulator = Float32(0.0)
-                    for tap in cutlass.range_constexpr(self.kernel_size):
-                        lag = self.kernel_size - 1 - tap
-                        if cutlass.const_expr(relative >= lag):
-                            accumulator = _fma(query[relative - lag], weights[tap], accumulator)
-                        elif cutlass.const_expr(self.history + relative >= lag):
-                            accumulator = _fma(history[self.history + relative - lag], weights[tap], accumulator)
-                    convolved = Float32(BFloat16(accumulator))
-                    activated = Float32(BFloat16(_mul(_sigmoid_triton(convolved), convolved)))
-                    if slot < 0:
-                        activated = Float32(0.0)
-                    if part == 2:
-                        conv_out[(tid % self.block_v) * self.nq + relative] = activated
-                    else:
-                        if cutlass.const_expr(relative < self.window):
-                            # Q/K columns are needed by every CTA of the cluster: push them.
-                            target = vectors.iterator + ((part * self.window + relative) * 128 + column)
-                            for peer in cutlass.range_constexpr(self.tiles):
-                                _st_cluster(target, Int32(peer), activated)
+                    if relative < count:
+                        accumulator = Float32(0.0)
+                        for tap in cutlass.range_constexpr(self.kernel_size):
+                            lag = self.kernel_size - 1 - tap
+                            if cutlass.const_expr(relative >= lag):
+                                accumulator = _fma(
+                                    query[relative - lag], weights[tap], accumulator
+                                )
+                            elif cutlass.const_expr(self.history + relative >= lag):
+                                accumulator = _fma(
+                                    history[self.history + relative - lag],
+                                    weights[tap],
+                                    accumulator,
+                                )
+                        convolved = Float32(BFloat16(accumulator))
+                        activated = Float32(
+                            BFloat16(_mul(_sigmoid_triton(convolved), convolved))
+                        )
+                        if slot < 0:
+                            activated = Float32(0.0)
+                        if part == 2:
+                            conv_out[(tid % self.block_v) * self.nq + relative] = (
+                                activated
+                            )
+                        else:
+                            if cutlass.const_expr(relative < self.window):
+                                # Q/K columns are needed by every CTA of the cluster: push them.
+                                target = vectors.iterator + (
+                                    (part * self.window + relative) * 128 + column
+                                )
+                                for peer in cutlass.range_constexpr(self.tiles):
+                                    _st_cluster(target, Int32(peer), activated)
                 if slot >= 0 and count > 0:
                     for position in cutlass.range_constexpr(self.history):
                         value = Float32(0.0)
@@ -327,40 +431,50 @@ class _FusedVerify:
                             value = history[position + 1]
                         else:
                             value = query[position + 1 - self.history]
-                        conv_state[state_base + Int64(position) * self.position_stride] = BFloat16(value)
+                        conv_state[
+                            state_base + Int64(position) * self.position_stride
+                        ] = BFloat16(value)
                     for candidate in cutlass.range_constexpr(self.spec):
                         conv_state[
-                            state_base + Int64(self.history + candidate) * self.position_stride
+                            state_base
+                            + Int64(self.history + candidate) * self.position_stride
                         ] = BFloat16(query[candidate + 1])
+            # Overlap state DRAM load with cluster_arrive -> cluster_wait.
             cute.arch.cluster_arrive()
+            s = cute.make_rmem_tensor((16,), Float32)
+            if source != self.null:
+                base = (
+                    source * state_stride
+                    + head.to(Int64) * self.strides[7]
+                    + row.to(Int64) * self.strides[8]
+                )
+                for j in cutlass.range_constexpr(16):
+                    s[j] = Float32(state[base + Int64(key_lane + j * 8)])
             cute.arch.cluster_wait()
 
             # ---- 2. recovery verification (arithmetic of _recovery._Verify) ----
-            source = Int64(indices[request.to(Int64) * index_stride])
             if source == self.null:
                 for pos in cutlass.range_constexpr(self.window):
                     if pos < count and key_lane == 0:
                         for peer in cutlass.range_constexpr(self.tiles):
-                            _st_cluster(decoded_all.iterator + (pos * 128 + row), Int32(peer), Float32(0.0))
+                            _st_cluster(
+                                decoded_all.iterator + (pos * 128 + row),
+                                Int32(peer),
+                                Float32(0.0),
+                            )
             else:
-                base = source * state_stride + head.to(Int64) * self.strides[7] + row.to(Int64) * self.strides[8]
-                s = cute.make_rmem_tensor((16,), Float32)
-                for j in cutlass.range_constexpr(16):
-                    s[j] = Float32(state[base + Int64(key_lane + j * 8)])
                 values = cute.make_rmem_tensor((self.window,), Float32)
-                betas = cute.make_rmem_tensor((self.window,), Float32)
                 for pos in cutlass.range_constexpr(self.window):
                     values[pos] = Float32(0.0)
-                    betas[pos] = Float32(0.0)
                     if pos < count:
-                        token = Int64(start + pos)
                         values[pos] = Float32(conv_out[local_row * self.nq + pos])
-                        betas[pos] = Float32(beta[token * beta_row_stride + head.to(Int64) * beta_head_stride])
-                a = cute.math.exp(Float32(a_log[head]), fastmath=False)
                 for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
                     pos = warp + step * warps
                     if pos < count:
-                        kg_base = source * kg_stride + (head.to(Int64) * self.window + Int64(pos)) * 256
+                        kg_base = (
+                            source * kg_stride
+                            + (head.to(Int64) * self.window + Int64(pos)) * 256
+                        )
                         qsum = Float32(0.0)
                         ksum = Float32(0.0)
                         for j in cutlass.range_constexpr(4):
@@ -371,35 +485,27 @@ class _FusedVerify:
                             ksum += kv * kv
                             if tile == 0:
                                 kg[kg_base + k.to(Int64)] = BFloat16(kv)
-                        qinv = cute.math.rsqrt(warp_reduce(qsum, _add) + 1.0e-6, fastmath=False)
-                        kinv = cute.math.rsqrt(warp_reduce(ksum, _add) + 1.0e-6, fastmath=False)
+                        qinv = cute.math.rsqrt(
+                            warp_reduce(qsum, _add) + 1.0e-6, fastmath=False
+                        )
+                        kinv = cute.math.rsqrt(
+                            warp_reduce(ksum, _add) + 1.0e-6, fastmath=False
+                        )
                         for j in cutlass.range_constexpr(4):
                             k = lane + j * 32
                             vectors[0, pos, k] = Float32(vectors[0, pos, k]) * qinv * scale
                             vectors[1, pos, k] = Float32(vectors[1, pos, k]) * kinv
-                for step in cutlass.range_constexpr((self.window * 128 + threads - 1) // threads):
-                    index = tid + step * threads
-                    pos = index // 128
-                    column = index % 128
-                    if index < self.window * 128 and pos < count:
-                        token = Int64(start + pos)
-                        raw = Float32(gate[token * self.strides[1] + head.to(Int64) * self.strides[2] + column.to(Int64)])
-                        biased = raw + Float32(bias[head.to(Int64) * self.strides[5] + column.to(Int64)])
-                        activated = lower / (1.0 + cute.math.exp(-a * biased, fastmath=False))
-                        vectors[2, pos, column] = cute.math.exp(activated, fastmath=False)
-                        if tile == 0:
-                            kg_base = source * kg_stride + (head.to(Int64) * self.window + Int64(pos)) * 256
-                            kg[kg_base + 128 + column.to(Int64)] = BFloat16(raw)
                 cute.arch.sync_threads()
                 for pos in cutlass.range_constexpr(self.window):
                     if pos < count:
+                        denom = Float32(inv_beta[pos])
                         dot = Float32(0.0)
                         for j in cutlass.range_constexpr(16):
                             k = key_lane + j * 8
                             s[j] = s[j] * Float32(vectors[2, pos, k])
                             dot += s[j] * Float32(vectors[1, pos, k])
                         dot = warp_reduce(dot, _add, 8)
-                        delta = (values[pos] - dot) / (1.0 + cute.math.exp(-betas[pos], fastmath=False))
+                        delta = (values[pos] - dot) / denom
                         decoded = Float32(0.0)
                         for j in cutlass.range_constexpr(16):
                             k = key_lane + j * 8
@@ -409,22 +515,30 @@ class _FusedVerify:
                         if key_lane == 0:
                             rounded = Float32(BFloat16(decoded))
                             for peer in cutlass.range_constexpr(self.tiles):
-                                _st_cluster(decoded_all.iterator + (pos * 128 + row), Int32(peer), rounded)
+                                _st_cluster(
+                                    decoded_all.iterator + (pos * 128 + row),
+                                    Int32(peer),
+                                    rounded,
+                                )
                             record = (
                                 source * correction_stride
                                 + (head.to(Int64) * self.window + Int64(pos)) * 128
                                 + row.to(Int64)
                             )
                             corrections[record] = delta
-            # Norm operands of (token = key_lane, row), loaded before the exchange.
+            # Overlap z & norm_weight DRAM loads with cluster_arrive -> cluster_wait.
+            cute.arch.cluster_arrive()
             norm_pos = key_lane
             gate_input = Float32(0.0)
             norm_value = Float32(norm_weight[row])
             if norm_pos < count:
                 gate_input = Float32(
-                    z[Int64(start + norm_pos) * z_row_stride + head.to(Int64) * z_head_stride + row.to(Int64)]
+                    z[
+                        Int64(start + norm_pos) * z_row_stride
+                        + head.to(Int64) * z_head_stride
+                        + row.to(Int64)
+                    ]
                 )
-            cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
 
             # ---- 3. gated RMSNorm in the Triton kernel's reduction order: 4 warps x 32 lanes, butterfly
@@ -437,60 +551,323 @@ class _FusedVerify:
                         value = Float32(decoded_all[pos, w * 32 + lane])
                         square = _mul(value, value)
                         for level in cutlass.range_constexpr(5):
-                            square = _addrn(square, cute.arch.shuffle_sync_bfly(square, offset=16 >> level))
+                            square = _addrn(
+                                square,
+                                cute.arch.shuffle_sync_bfly(square, offset=16 >> level),
+                            )
                         sums[w] = square
                     total = _addrn(_addrn(sums[0], sums[2]), _addrn(sums[1], sums[3]))
                     if lane == 0:
-                        inverse_rms[pos] = _rsqrt_ftz(_addrn(eps, _div_full(total, Float32(128.0))))
+                        inverse_rms[pos] = _rsqrt_ftz(
+                            _addrn(eps, _div_full(total, Float32(128.0)))
+                        )
             cute.arch.sync_threads()
             if norm_pos < count:
                 token = Int64(start + norm_pos)
-                normalized = _mul(Float32(inverse_rms[norm_pos]), Float32(decoded_all[norm_pos, row]))
+                normalized = _mul(
+                    Float32(inverse_rms[norm_pos]), Float32(decoded_all[norm_pos, row])
+                )
                 weighted = _mul(normalized, norm_value)
-                off = token * self.strides[9] + head.to(Int64) * self.strides[10] + row.to(Int64)
+                off = (
+                    token * self.strides[9]
+                    + head.to(Int64) * self.strides[10]
+                    + row.to(Int64)
+                )
                 output[off] = BFloat16(_mul(weighted, _sigmoid_triton(gate_input)))
 
 
-class FusedVerifyBinding:
-    """A prepared one-launch verify: the gdn recovery binding plus the speculative conv binding."""
+def _scalars(scale, lower_bound, eps):
+    import math
 
-    def __init__(self, binding, conv, launch, args):
+    scale = float(128**-0.5 if scale is None else scale)
+    lower_bound, eps = float(lower_bound), float(eps)
+    if not (
+        math.isfinite(scale)
+        and scale > 0
+        and math.isfinite(eps)
+        and eps > 0
+        and math.isfinite(lower_bound)
+        and lower_bound < 0
+    ):
+        raise ValueError(
+            "fused KDA verify requires finite positive scale/eps and a finite negative lower bound"
+        )
+    return scale, lower_bound, eps
+
+
+def _shared_metadata(binding, conv):
+    for name in ("query_start_loc", "num_accepted_tokens", "num_seqs", "num_tokens"):
+        left, right = getattr(binding, name), getattr(conv, name)
+        if (
+            left.data_ptr() != right.data_ptr()
+            or left.shape != right.shape
+            or left.dtype != right.dtype
+            or left.device != right.device
+            or left.stride() != right.stride()
+        ):
+            raise ValueError(
+                f"fused KDA verify requires shared convolution/recovery {name}"
+            )
+
+
+_RECURRENCE_SEMANTICS = (
+    "gate_activation",
+    "qk_l2norm",
+    "state_dtype",
+    "key_heads",
+    "value_heads",
+    "state_index_columns",
+    "null_state_index",
+    "recover_speculative_state",
+)
+_CONVOLUTION_SEMANTICS = (
+    "mode",
+    "channels",
+    "kernel_size",
+    "dilation",
+    "max_speculative_tokens",
+    "round_before_silu",
+    "bias_dtype",
+)
+
+
+def _check_dynamic_plan(operands, component, expected):
+    """An optional attached plan must agree with the prepared operator's semantics."""
+    from b12x.preparation.types import require_prepared
+
+    plan = getattr(operands, "plan", None)
+    if plan is None:
+        return
+    query = require_prepared(plan, component).query
+    for name, value in expected:
+        if getattr(query, name) != value:
+            raise ValueError(
+                f"fused KDA {component} plan has incompatible semantics: {name}"
+            )
+
+
+def _operands(binding, conv):
+    return (
+        conv.x,
+        conv.conv_weight,
+        conv.state_slot_ids,
+        conv.state_is_fresh.view(torch.uint8),
+        conv.num_accepted_tokens,
+        conv.conv_state,
+        binding.raw_g,
+        binding.raw_beta,
+        binding.A_log,
+        binding.dt_bias,
+        binding.recurrent_state,
+        binding.query_start_loc,
+        binding.state_indices,
+        binding.num_seqs,
+        binding.num_tokens,
+        binding.output,
+        binding.z,
+        binding.norm_weight,
+        binding.correction_cache,
+        binding.kg_cache,
+    )
+
+
+_OPERAND_NAMES = (
+    "x",
+    "conv_weight",
+    "state_slot_ids",
+    "state_is_fresh",
+    "num_accepted_tokens",
+    "conv_state",
+    "raw_g",
+    "raw_beta",
+    "A_log",
+    "dt_bias",
+    "recurrent_state",
+    "query_start_loc",
+    "state_indices",
+    "num_seqs",
+    "num_tokens",
+    "output",
+    "z",
+    "norm_weight",
+    "correction_cache",
+    "kg_cache",
+)
+# These strides are launch arguments; all other strides are compiled constants.
+_RUNTIME_STRIDES = {
+    "conv_state": (0,),
+    "raw_beta": (0, 1),
+    "recurrent_state": (0,),
+    "state_indices": (0,),
+    "z": (0, 1),
+    "correction_cache": (0,),
+    "kg_cache": (0,),
+}
+
+
+def _check_operands(tensors, specifications):
+    import math
+
+    from ._impl import _overlaps, _paged_overlaps
+
+    paged = {"conv_state", "recurrent_state", "correction_cache", "kg_cache"}
+    for name, tensor, (shape, dtype, device, strides) in zip(
+        _OPERAND_NAMES, tensors, specifications, strict=True
+    ):
+        if tensor.dtype != dtype:
+            raise TypeError(f"fused KDA {name} must have prepared dtype {dtype}")
+        if tensor.shape != shape or tensor.device != device:
+            raise ValueError(
+                f"fused KDA {name} must have prepared shape {shape} on {device}"
+            )
+        if any(
+            expected is not None and actual != expected
+            for actual, expected in zip(tensor.stride(), strides, strict=True)
+        ):
+            raise ValueError(f"fused KDA {name} differs from its compiled strides")
+        if name in paged and tensor.stride(0) < math.prod(tensor.shape[1:]):
+            raise ValueError(f"fused KDA {name} state slots must not overlap")
+    mutable = {"conv_state", "output", "correction_cache", "kg_cache"}
+    for index, (left_name, left) in enumerate(
+        zip(_OPERAND_NAMES, tensors, strict=True)
+    ):
+        for right_name, right in zip(
+            _OPERAND_NAMES[index + 1 :], tensors[index + 1 :], strict=True
+        ):
+            if left_name not in mutable and right_name not in mutable:
+                continue
+            overlaps = (
+                _paged_overlaps
+                if left_name in paged and right_name in paged
+                else _overlaps
+            )
+            if overlaps(left, right):
+                raise ValueError(
+                    f"fused KDA operands {left_name} and {right_name} must not overlap"
+                )
+
+
+class FusedVerifyBinding:
+    """A prepared one-launch verify with static or caller-owned dynamic operands."""
+
+    def __init__(self, binding, conv, launch, args, build_args, device):
         self.binding, self.conv, self._launch, self._args = binding, conv, launch, args
+        self._build_args = build_args
+        self.device = device
 
     def run(self, *, scale, lower_bound, eps):
-        self._launch(*self._args, scale, lower_bound, eps, current_cuda_stream())
+        scale, lower_bound, eps = _scalars(scale, lower_bound, eps)
+        if self._args is None:
+            raise ValueError(
+                "this fused verify retains no preparation examples; use run_dynamic"
+            )
+        with torch.cuda.device(self.device):
+            self._launch(*self._args, scale, lower_bound, eps, current_cuda_stream())
+
+    def run_dynamic(self, binding, conv, *, scale, lower_bound, eps):
+        """Launch with fresh caller-owned tensors; no preparation pointers are retained."""
+        scale, lower_bound, eps = _scalars(scale, lower_bound, eps)
+        args = self._build_args(binding, conv)
+        with torch.cuda.device(self.device):
+            self._launch(*args, scale, lower_bound, eps, current_cuda_stream())
 
 
-def prepare(binding, conv):
+def prepare(binding, conv, *, retain_examples=True):
     """Compile (cached by geometry) and pre-build the launch arguments of the fused verify."""
     from b12x.preparation.types import require_prepared
 
     state = require_prepared(binding.plan, "attention.gdn")
     query = state.query
     layout = state.layout
-    block_v = layout.recurrent_block_v
+    # Prefer 4-CTA clusters (block_v=32, 8 warps = 1 pass over window<=8) over
+    # 8-CTA clusters (block_v=16, 2 waves in C4): bitwise identical, 1.31x faster in C4.
+    block_v = 32 if layout.recurrent_block_v in (16, 32) else layout.recurrent_block_v
     cq = require_prepared(conv.plan, "sequence.short_conv").query
     if not query.recover_speculative_state:
         raise ValueError("fused KDA verify requires recover_speculative_state")
     if block_v not in (16, 32) or query.value_heads != query.key_heads:
-        raise ValueError("fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads")
-    if cq.mode != "decode" or cq.max_speculative_tokens < 1 or cq.kernel_size != 4 or cq.dilation != 1:
-        raise ValueError("fused KDA verify requires speculative decode convolution, kernel 4, dilation 1")
-    if cq.channels != 3 * query.value_heads * 128 or not cq.round_before_silu or conv.conv_bias is not None:
-        raise ValueError("fused KDA verify requires 3 x heads x 128 channels, BF16 rounding, no bias")
+        raise ValueError(
+            "fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads"
+        )
+    if (
+        cq.mode != "decode"
+        or cq.max_speculative_tokens < 1
+        or cq.kernel_size != 4
+        or cq.dilation != 1
+    ):
+        raise ValueError(
+            "fused KDA verify requires speculative decode convolution, kernel 4, dilation 1"
+        )
+    if (
+        cq.channels != 3 * query.value_heads * 128
+        or not cq.round_before_silu
+        or conv.conv_bias is not None
+    ):
+        raise ValueError(
+            "fused KDA verify requires 3 x heads x 128 channels, BF16 rounding, no bias"
+        )
     if query.state_index_columns > 8:
-        raise ValueError("fused KDA verify requires a verify window of at most 8 tokens")
+        raise ValueError(
+            "fused KDA verify requires a verify window of at most 8 tokens"
+        )
     if cq.max_speculative_tokens + 1 < query.state_index_columns:
-        raise ValueError("fused KDA verify requires a conv window covering the verify window")
+        raise ValueError(
+            "fused KDA verify requires a conv window covering the verify window"
+        )
+    _shared_metadata(binding, conv)
+    from ._preparation import _kda_strides
+
+    strides = _kda_strides(
+        binding.mixed_qkv,
+        binding.raw_g,
+        binding.raw_beta,
+        binding.dt_bias,
+        binding.recurrent_state,
+        binding.output,
+    )
+    if any(
+        strides[index] != query.kda_strides[index]
+        for index in (0, 1, 2, 5, 7, 8, 9, 10)
+    ):
+        raise ValueError(
+            "fused KDA preparation strides differ from the selected recurrence plan"
+        )
+    if conv.x.stride() != (cq.input_row_stride, 1):
+        raise ValueError(
+            "fused KDA preparation input strides differ from the convolution plan"
+        )
+    for name, dtype in (
+        ("A_log", query.a_log_dtype),
+        ("dt_bias", query.dt_bias_dtype),
+        ("state_indices", query.state_indices_dtype),
+    ):
+        if getattr(binding, name).dtype != getattr(torch, dtype):
+            raise ValueError(
+                f"fused KDA {name} dtype differs from the selected recurrence plan"
+            )
     if binding.mixed_qkv.data_ptr() != conv.out.data_ptr():
-        raise ValueError("fused KDA verify requires the conv output to be the recurrence input")
-    if conv.x.stride(1) != 1 or binding.z.stride(2) != 1 or binding.output.stride(2) != 1:
+        raise ValueError(
+            "fused KDA verify requires the conv output to be the recurrence input"
+        )
+    if (
+        conv.x.stride(1) != 1
+        or binding.z.stride(2) != 1
+        or binding.output.stride(2) != 1
+    ):
         raise ValueError("fused KDA verify requires unit inner strides")
-    if conv.conv_weight.stride() != (cq.kernel_size, 1) or binding.norm_weight.stride() != (1,):
+    if conv.conv_weight.stride() != (
+        cq.kernel_size,
+        1,
+    ) or binding.norm_weight.stride() != (1,):
         raise ValueError("fused KDA verify requires contiguous conv and norm weights")
     capacity = binding.state_indices.shape[0]
-    if cq.max_seqs != capacity or binding.num_accepted_tokens.data_ptr() != conv.num_accepted_tokens.data_ptr():
-        raise ValueError("fused KDA verify requires one request capacity and shared accepted counts")
+    if (
+        cq.max_seqs != capacity
+        or binding.num_accepted_tokens.data_ptr() != conv.num_accepted_tokens.data_ptr()
+    ):
+        raise ValueError(
+            "fused KDA verify requires one request capacity and shared accepted counts"
+        )
     conv_strides = (conv.conv_state.stride(1), conv.conv_state.stride(2))
     weight_type = _numeric_type(conv.conv_weight.dtype)
     norm_type = _numeric_type(binding.norm_weight.dtype)
@@ -498,69 +875,162 @@ def prepare(binding, conv):
     bias_type = _numeric_type(binding.dt_bias.dtype)
     index_type = _numeric_type(binding.state_indices.dtype)
     vtypes = (
-        BFloat16, weight_type, Int64, Uint8, Int32, BFloat16,
-        BFloat16, BFloat16, a_type, bias_type, Float32, Int32, index_type, Int32, Int32,
-        BFloat16, BFloat16, norm_type, Float32, BFloat16,
+        BFloat16,
+        weight_type,
+        Int64,
+        Uint8,
+        Int32,
+        BFloat16,
+        BFloat16,
+        BFloat16,
+        a_type,
+        bias_type,
+        Float32,
+        Int32,
+        index_type,
+        Int32,
+        Int32,
+        BFloat16,
+        BFloat16,
+        norm_type,
+        Float32,
+        BFloat16,
     )
     strides = (*query.kda_strides[:6], 0, *query.kda_strides[7:])
     key = (
-        query.value_heads, query.state_index_columns, block_v, query.null_state_index,
-        cq.max_speculative_tokens, cq.input_row_stride, conv_strides, str(conv.conv_weight.dtype),
-        str(binding.norm_weight.dtype), query.a_log_dtype, query.dt_bias_dtype, query.state_indices_dtype, strides,
+        query.value_heads,
+        query.state_index_columns,
+        block_v,
+        query.null_state_index,
+        cq.max_speculative_tokens,
+        cq.input_row_stride,
+        conv_strides,
+        str(conv.conv_weight.dtype),
+        str(binding.norm_weight.dtype),
+        query.a_log_dtype,
+        query.dt_bias_dtype,
+        query.state_indices_dtype,
+        strides,
     )
-    kernel = _FusedVerify(query, cq, block_v, conv_strides, weight_type, norm_type)
-    launch = b12x_compile(
-        kernel,
-        *(_fake_pointer(t) for t in vtypes),
-        *(Int64(1) for _ in range(9)),
-        Int32(1),
-        Int32(1),
-        Float32(1.0),
-        Float32(-5.0),
-        Float32(1e-6),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("sequence.gdn_decode.kda_fused_verify", 1, key),
+    torch_types = {
+        BFloat16: torch.bfloat16,
+        Float32: torch.float32,
+        Int32: torch.int32,
+        Int64: torch.int64,
+        Uint8: torch.uint8,
+    }
+    examples = _operands(binding, conv)
+    specifications = tuple(
+        (
+            tuple(tensor.shape),
+            torch_types[kind],
+            conv.x.device,
+            tuple(
+                None if axis in _RUNTIME_STRIDES.get(name, ()) else stride
+                for axis, stride in enumerate(tensor.stride())
+            ),
+        )
+        for name, tensor, kind in zip(_OPERAND_NAMES, examples, vtypes, strict=True)
     )
-    tensors = (
-        conv.x, conv.conv_weight, conv.state_slot_ids, conv.state_is_fresh.view(torch.uint8),
-        conv.num_accepted_tokens, conv.conv_state,
-        binding.raw_g, binding.raw_beta, binding.A_log, binding.dt_bias, binding.recurrent_state,
-        binding.query_start_loc, binding.state_indices, binding.num_seqs, binding.num_tokens,
-        binding.output, binding.z, binding.norm_weight, binding.correction_cache, binding.kg_cache,
+    _check_operands(examples, specifications)
+    # Retain immutable metadata only; plans can own the example tensors.
+    recurrence_semantics = tuple(
+        (name, getattr(query, name)) for name in _RECURRENCE_SEMANTICS
     )
-    args = (
-        *(_pointer(t, ty) for t, ty in zip(tensors, vtypes, strict=True)),
-        conv.conv_state.stride(0),
-        binding.state_indices.stride(0),
-        binding.recurrent_state.stride(0),
-        binding.correction_cache.stride(0),
-        binding.kg_cache.stride(0),
-        binding.raw_beta.stride(0),
-        binding.raw_beta.stride(1),
-        binding.z.stride(0),
-        binding.z.stride(1),
-        capacity,
-        binding.output.shape[0],
+    convolution_semantics = tuple(
+        (name, getattr(cq, name)) for name in _CONVOLUTION_SEMANTICS
     )
-    return FusedVerifyBinding(binding, conv, launch, args)
+
+    with torch.cuda.device(binding.output.device):
+        kernel = _FusedVerify(query, cq, block_v, conv_strides, weight_type, norm_type)
+        launch = b12x_compile(
+            kernel,
+            *(_fake_pointer(t) for t in vtypes),
+            *(Int64(1) for _ in range(9)),
+            Int32(1),
+            Int32(1),
+            Float32(1.0),
+            Float32(-5.0),
+            Float32(1e-6),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "sequence.gdn_decode.kda_fused_verify", 2, key
+            ),
+        )
+
+    def build_args(binding, conv):
+        if getattr(conv, "conv_bias", None) is not None:
+            raise ValueError("fused KDA verify does not support convolution bias")
+        _check_dynamic_plan(binding, "attention.gdn", recurrence_semantics)
+        _check_dynamic_plan(conv, "sequence.short_conv", convolution_semantics)
+        _shared_metadata(binding, conv)
+        tensors = _operands(binding, conv)
+        _check_operands(tensors, specifications)
+        return (
+            *(_pointer(t, ty) for t, ty in zip(tensors, vtypes, strict=True)),
+            conv.conv_state.stride(0),
+            binding.state_indices.stride(0),
+            binding.recurrent_state.stride(0),
+            binding.correction_cache.stride(0),
+            binding.kg_cache.stride(0),
+            binding.raw_beta.stride(0),
+            binding.raw_beta.stride(1),
+            binding.z.stride(0),
+            binding.z.stride(1),
+            binding.state_indices.shape[0],
+            binding.output.shape[0],
+        )
+
+    args = build_args(binding, conv) if retain_examples else None
+    return FusedVerifyBinding(
+        binding if retain_examples else None,
+        conv if retain_examples else None,
+        launch,
+        args,
+        build_args,
+        binding.output.device,
+    )
 
 
-def prepare_kda_fused_verify(binding, conv):
-    """Public: prepare the one-launch verify for a KDA recovery binding and its speculative conv binding.
+def prepare_kda_fused_verify(binding, conv, *, retain_examples=True):
+    """Prepare experimental fused KDA recovery verification and short convolution.
 
-    Call at preparation/finalize time (it may compile); ``run_kda_fused_verify`` is graph-capturable.
-    Replaces ``short_conv.run(conv)`` followed by ``run_kda(binding)``; ``conv.out`` (the
-    recurrence input) is not written.
+    Calling this experimental API explicitly opts in; no environment switch is
+    required. Prepare before capture. The supported contract is kernel size 4,
+    dilation 1, no convolution bias, BF16 rounding, equal KDA key/value heads,
+    recurrent block size 16 or 32, and at most eight verification positions.
+    Convolution and recurrence must share starts, accepted counts, live counts,
+    and the convolution-output/recurrence-input allocation. That intermediate
+    output is not written by the fused kernel.
+
+    With ``retain_examples=False`` the binding keeps only compiled programs and
+    tensor metadata. Supply ``binding`` and ``conv`` to ``run_kda_fused_verify``
+    for each invocation; shapes, dtypes, devices and compiled strides must match.
     """
-    return prepare(binding, conv)
+    return prepare(binding, conv, retain_examples=retain_examples)
 
 
-def run_kda_fused_verify(fused, *, lower_bound=-5.0, eps=1e-6, scale=None):
-    import math
+def run_kda_fused_verify(
+    fused, *, binding=None, conv=None, lower_bound=-5.0, eps=1e-6, scale=None
+):
+    """Run the explicitly selected experimental fused KDA operation during capture.
 
-    lower_bound, eps = float(lower_bound), float(eps)
-    scale = float(128**-0.5 if scale is None else scale)
-    if not (math.isfinite(lower_bound) and lower_bound < 0 and math.isfinite(eps) and eps > 0 and scale > 0):
-        raise ValueError("fused KDA verify requires a negative lower bound and positive eps/scale")
-    fused.run(scale=scale, lower_bound=lower_bound, eps=eps)
-    return fused.binding.output
+    The preparation limits documented by ``prepare_kda_fused_verify`` apply.
+    Omit both operands to use retained examples, or supply both for a dynamic
+    invocation, including when preparation used ``retain_examples=False``.
+    Dynamic calls preserve prepared shapes and compiled strides; launch-time
+    outer strides may vary. Kernel semantics, including the null-state policy,
+    remain fixed by preparation. Planless tensor operands inherit those semantics;
+    any attached plans must agree with them without changing prepared capacities.
+    Convolution bias remains unsupported. Mutable operands must not overlap each other or
+    read-only operands. Scalars must be finite with scale/epsilon positive and
+    the gate lower bound negative. Returns the supplied or retained output.
+    """
+    scale, lower_bound, eps = _scalars(scale, lower_bound, eps)
+    if (binding is None) != (conv is None):
+        raise ValueError("fused KDA dynamic invocation requires both binding and conv")
+    if binding is None:
+        fused.run(scale=scale, lower_bound=lower_bound, eps=eps)
+        return fused.binding.output
+    fused.run_dynamic(binding, conv, scale=scale, lower_bound=lower_bound, eps=eps)
+    return binding.output

@@ -136,6 +136,21 @@ def compile_packed(
                 runtime_int64s=1,
             )
         if config.mode == "a16":
+            if config.a16_backend == "tc_gemv":
+                from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
+
+                return {
+                    "gemm": compile_mxfp8_tc_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.in_features,
+                        query.padded_in_features,
+                        query.num_tokens,
+                        config.split_k,
+                        config.mma_warps or 8,
+                    ),
+                    **activation_program,
+                }
             if config.tile_n == 4:
                 from ._iq2_xs_gemv import compile_gemv
 
@@ -340,6 +355,12 @@ def _workspace_bytes(query, config, device=None):
 
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
+        if config.a16_backend == "tc_gemv":
+            from ._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+
+            return mxfp8_tc_gemv_workspace_bytes(
+                query.num_tokens, query.out_features, config.split_k
+            )
         slices = effective_a16_config(query, config)[2]
         partials = (
             slices * query.num_tokens * query.out_features * 4 if slices > 1 else 0
@@ -405,6 +426,7 @@ class _PackedExecutionState:
     short_dense: object | None = None
     iq2_lut: torch.Tensor | None = None
     reference_matmul: object | None = None
+    tc_flags: torch.Tensor | None = None
 
     @property
     def owned_nbytes(self) -> int:
@@ -473,7 +495,18 @@ class _PackedExecutionState:
             raise ValueError(
                 "packed execution exceeds its capacity or differs from its exact M"
             )
-        if source.is_contiguous() != q.source_contiguous or (
+        is_tc_gemv = config.mode == "a16" and config.a16_backend == "tc_gemv"
+        source_layout_ok = source.is_contiguous() or (
+            is_tc_gemv
+            and source.ndim == 2
+            and source.stride(1) == 1
+            and source.stride(0) % 8 == 0
+        )
+        source_align_ok = bool(source.data_ptr() % 16 == 0) and source_layout_ok
+        if is_tc_gemv:
+            if not source_layout_ok or (source_align_ok != q.source_aligned and m):
+                raise ValueError("packed TC-GEMV source layout differs from preparation")
+        elif source.is_contiguous() != q.source_contiguous or (
             bool(source.data_ptr() % 16 == 0) != q.source_aligned and m
         ):
             raise ValueError("packed source layout differs from preparation")
@@ -557,7 +590,10 @@ class _PackedExecutionState:
                     else workspace.view(torch.float32),
                 )[:, :, 0]
                 return result.view(*source.shape[:-1], q.out_features)
-            _check_tensor("source", source, self.device, torch.bfloat16)
+            if not is_tc_gemv:
+                _check_tensor("source", source, self.device, torch.bfloat16)
+            elif source.numel() and source.data_ptr() % 16:
+                raise ValueError("source must be 16-byte aligned")
             out = _validate_output(source, out, q.out_features)
             reads = (source, values, scale_bytes) + ((global_scale,) if nvfp4 else ())
             if q.recipe in IQ2_CODECS:
@@ -687,6 +723,22 @@ class _PackedExecutionState:
                         destination.add_(addend.view(m, q.out_features))
                 if q.output_partition is not None:
                     out.view(m, q.out_features).copy_(destination[:, first:end])
+                return out
+            if config.mode == "a16" and config.a16_backend == "tc_gemv":
+                src_2d = (
+                    source
+                    if source.ndim == 2
+                    else source.view(m, q.in_features)
+                )
+                self.programs["gemm"](
+                    src_2d,
+                    values,
+                    scale_bytes,
+                    out.view(m, q.out_features),
+                    workspace if config.split_k > 1 else None,
+                    self.tc_flags,
+                    cuda_stream_to_int(stream),
+                )
                 return out
             if config.mode == "a16":
                 if (
@@ -895,6 +947,27 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                     else resident.numel() * resident.element_size(),
                 )
             )
+        if (
+            config.mode == "a16"
+            and config.a16_backend == "tc_gemv"
+            and config.split_k > 1
+        ):
+            from ._mxfp8_tc_gemv import _FLAGS_CACHE, mxfp8_tc_gemv_flags_bytes
+
+            fbytes = mxfp8_tc_gemv_flags_bytes(query.out_features, config.split_k)
+            fkey = (
+                device.ordinal,
+                query.out_features,
+                query.padded_in_features,
+                config.split_k,
+            )
+            persistent.append(
+                PersistentMemory(
+                    ("blockscaled.mxfp8_tc_gemv_flags", *fkey),
+                    fbytes,
+                    fbytes if fkey in _FLAGS_CACHE else 0,
+                )
+            )
         return MemoryRequirements(scratch, tuple(persistent))
 
     def materialize(selection, device):
@@ -992,6 +1065,20 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             reference_matmul = ReferenceMatmul(rows=query.num_tokens, columns=query.out_features,
                 inner=query.in_features, logical_rows=query.reference_rows,
                 logical_columns=query.out_features, device=resolved_device)
+        tc_flags = None
+        if (
+            config.mode == "a16"
+            and config.a16_backend == "tc_gemv"
+            and config.split_k > 1
+        ):
+            from ._mxfp8_tc_gemv import cached_mxfp8_tc_gemv_flags
+
+            tc_flags = cached_mxfp8_tc_gemv_flags(
+                resolved_device,
+                query.out_features,
+                query.padded_in_features,
+                config.split_k,
+            )
         return _PackedExecutionState(
             query,
             config,
@@ -1009,6 +1096,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             short_core,
             lut,
             reference_matmul,
+            tc_flags,
         )
 
     return Plan(
@@ -1078,7 +1166,17 @@ def _query_bf16_from_call(
         activation_scale_available=activation_global_scale is not None,
         global_scale_kind=weight.global_scale_kind if fp4 else "none",
         source_contiguous=source.is_contiguous(),
-        source_aligned=source.data_ptr() % 16 == 0,
+        source_aligned=(
+            source.data_ptr() % 16 == 0
+            and (
+                source.is_contiguous()
+                or (
+                    source.ndim == 2
+                    and source.stride(1) == 1
+                    and source.stride(0) % 8 == 0
+                )
+            )
+        ),
         output_mode="functional" if out is None else "provided",
         workspace_form="owned" if workspace is None else "provided",
         workspace_nbytes=None if workspace is None else workspace.numel(),

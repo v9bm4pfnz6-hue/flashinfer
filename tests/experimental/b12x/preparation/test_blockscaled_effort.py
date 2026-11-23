@@ -78,6 +78,9 @@ def test_performance_filters_lift_at_audit_and_dominance_rules_hold(
         tile_k=tile_k,
         split_k=1,
         mma_warps=mma_warps,
+        a16_backend="auto",
+        dense_config=None,
+        fuse_swiglu=False,
     )
     with pytest.raises(ValueError, match=rule):
         TUNING.lower(replace(q, autotune_effort="default"), DEVICE, choice)
@@ -92,7 +95,17 @@ def test_performance_filters_lift_at_audit_and_dominance_rules_hold(
 @pytest.mark.parametrize("level", LEVELS)
 def test_mxfp8_row_support_precision_and_workspace_stay_mandatory(level):
     q = query("mxfp8", m=64, autotune_effort=level)
-    choice = dict(mode="a16", tile_m=32, tile_n=64, tile_k=64, split_k=1, mma_warps=4)
+    choice = dict(
+        mode="a16",
+        tile_m=32,
+        tile_n=64,
+        tile_k=64,
+        split_k=1,
+        mma_warps=4,
+        a16_backend="auto",
+        dense_config=None,
+        fuse_swiglu=False,
+    )
     with pytest.raises(ValueError):
         TUNING.lower(q, DEVICE, choice)
     with pytest.raises(ValueError):
