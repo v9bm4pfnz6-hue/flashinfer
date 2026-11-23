@@ -258,6 +258,8 @@ class _OneshotLaunch(_PackedMath):
             "remote_push_full",
             "remote_push_rsag",
             "remote_push_rsag_side",
+            "remote_push_full_mcast",
+            "remote_push_rsag_mcast",
         ):
             raise ValueError(f"invalid plain oneshot transport {transport!r}")
         if transport.startswith("tp2_remote_push") and (
@@ -280,12 +282,14 @@ class _OneshotLaunch(_PackedMath):
             raise ValueError(
                 "tagged peer push requires graph-owned staged FP16/BF16 input"
             )
-        if transport == "remote_push_rsag_side" and world_size != 9:
-            raise ValueError("the side-entry result routes are defined for nine ranks")
+        if transport in ("remote_push_rsag_side", "remote_push_full_mcast", "remote_push_rsag_mcast") and world_size != 9:
+            raise ValueError("world-9 topology/multicast transports are defined for nine ranks")
         if transport in (
             "remote_push_full",
             "remote_push_rsag",
             "remote_push_rsag_side",
+            "remote_push_full_mcast",
+            "remote_push_rsag_mcast",
         ) and (
             world_size not in (2, 3, 4, 6, 8, 9, 10)
             or not stage_input
@@ -301,9 +305,9 @@ class _OneshotLaunch(_PackedMath):
         self._device_slot_selection = bool(device_slot_selection)
         self._slot_bias = int(slot_bias) & 1
         self._transport = transport
-        # Reduce-scatter, then the owners' results gathered: pushed to every peer, or sent
-        # along the nine-rank side-entry routes and forwarded by the ranks that receive them.
-        self._rsag = transport in ("remote_push_rsag", "remote_push_rsag_side")
+        # Reduce-scatter, then the owners' results gathered: pushed to every peer, sent along
+        # side-entry routes, or broadcast in 1 hop via PEX88096 hardware PCIe multicast.
+        self._rsag = transport in ("remote_push_rsag", "remote_push_rsag_side", "remote_push_rsag_mcast")
         self._side_forwards = (
             side_entry_forwards(self._rank)
             if transport == "remote_push_rsag_side"
@@ -539,6 +543,274 @@ class _OneshotLaunch(_PackedMath):
                         self_signal + Int64(_GRAPH_ARRIVED_OFFSET),
                         Uint32(gdim),
                     )
+        elif cutlass.const_expr(self._transport == "remote_push_full_mcast"):
+            slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
+            mcast_send = Int64(slot_table[9])
+            mcast_recv = Int64(slot_table[10])
+            group_stride = Int64(8 << 20)
+            publish_index = index
+            while publish_index < size_packs:
+                words = ld_global_v4_u32(input_base + Int64(publish_index) * Int64(16))
+                self._publish_bf16_words(
+                    mcast_send + Int64(publish_index) * Int64(16), words
+                )
+                publish_index += stride
+
+            while index < size_packs:
+                incoming = cute.make_rmem_tensor((self._world_size, 4), Uint32)
+                self_words = ld_global_v4_u32(input_base + Int64(index) * Int64(16))
+                for word in cutlass.range_constexpr(4):
+                    incoming[self._rank, word] = self_words[word]
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    waiting = cutlass.Boolean(False)
+                    for peer in cutlass.range_constexpr(self._world_size):
+                        if cutlass.const_expr(peer != self._rank):
+                            addr = (
+                                mcast_recv
+                                + Int64(peer) * group_stride
+                                + Int64(index) * Int64(16)
+                            )
+                            w = ld_relaxed_sys_global_v4_u32(addr)
+                            for word in cutlass.range_constexpr(4):
+                                incoming[peer, word] = w[word]
+                                waiting = (
+                                    waiting
+                                    | ((w[word] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w[word] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                accumulator = cute.make_rmem_tensor((8,), Float32)
+                for peer_index in cutlass.range_constexpr(self._world_size):
+                    peer = (self._rank + peer_index) % self._world_size
+                    self._accumulate_words(
+                        accumulator,
+                        incoming[peer, 0],
+                        incoming[peer, 1],
+                        incoming[peer, 2],
+                        incoming[peer, 3],
+                        peer_index == 0,
+                    )
+                self._store_accumulator(
+                    output_base + Int64(index) * Int64(16), accumulator
+                )
+                for peer in cutlass.range_constexpr(self._world_size):
+                    if cutlass.const_expr(peer != self._rank):
+                        addr = (
+                            mcast_recv
+                            + Int64(peer) * group_stride
+                            + Int64(index) * Int64(16)
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                index += stride
+        elif cutlass.const_expr(self._transport == "remote_push_rsag_mcast"):
+            slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
+            local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
+            mcast_send = Int64(slot_table[9])
+            mcast_recv = Int64(slot_table[10])
+            group_stride = Int64(8 << 20)
+            part = size_packs // Int32(self._world_size)
+
+            # Phase 1: Zero-division CTA-partitioned staggered cyclic Reduce-Scatter push
+            # When gdim >= 8, each CTA (bidx & 7) owns one target peer -> 100% coalesced warps,
+            # 100% SM utilization, zero integer division, and zero 9-to-1 incast!
+            if Int32(gdim) >= Int32(8):
+                lane_step = Int32(bidx) & Int32(7)
+                sub_b = Int32(bidx) >> Int32(3)
+                sub_g = (Int32(gdim) + Int32(7) - lane_step) >> Int32(3)
+                sub_stride = sub_g * Int32(self._threads)
+                owner = (Int32(self._rank) + Int32(1) + lane_step) % Int32(self._world_size)
+                start = owner * part
+                end = size_packs if owner == Int32(self._world_size - 1) else start + part
+                owner_base = (
+                    Int64(slot_table[owner])
+                    + plain_region_packs * Int64(16)
+                    + Int64(self._rank) * plain_capacity_packs * Int64(16)
+                )
+                off = sub_b * Int32(self._threads) + Int32(tidx)
+                while start + off < end:
+                    gidx = start + off
+                    words = ld_global_v4_u32(input_base + Int64(gidx) * Int64(16))
+                    self._publish_bf16_words(owner_base + Int64(gidx) * Int64(16), words)
+                    off += sub_stride
+            else:
+                for step in cutlass.range_constexpr(1, self._world_size):
+                    owner = (self._rank + step) % self._world_size
+                    start = Int32(owner) * part
+                    end = size_packs if owner == self._world_size - 1 else start + part
+                    off = index
+                    while start + off < end:
+                        gidx = start + off
+                        words = ld_global_v4_u32(input_base + Int64(gidx) * Int64(16))
+                        address = (
+                            Int64(slot_table[owner])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(gidx)
+                            )
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(address, words)
+                        off += stride
+
+            # Phase 2: Owner FP32 reduce (8-way parallel MLP poll) + 1-Hop HW Multicast!
+            my_start = Int32(self._rank) * part
+            my_end = size_packs if self._rank == self._world_size - 1 else my_start + part
+            off = index
+            while my_start + off < my_end:
+                gidx = my_start + off
+                incoming = cute.make_rmem_tensor((self._world_size, 4), Uint32)
+                self_words = ld_global_v4_u32(input_base + Int64(gidx) * Int64(16))
+                for word in cutlass.range_constexpr(4):
+                    incoming[self._rank, word] = self_words[word]
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    waiting = cutlass.Boolean(False)
+                    for peer in cutlass.range_constexpr(self._world_size):
+                        if cutlass.const_expr(peer != self._rank):
+                            addr = local_base + (
+                                Int64(peer) * plain_capacity_packs + Int64(gidx)
+                            ) * Int64(16)
+                            w = ld_relaxed_sys_global_v4_u32(addr)
+                            for word in cutlass.range_constexpr(4):
+                                incoming[peer, word] = w[word]
+                                waiting = (
+                                    waiting
+                                    | ((w[word] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w[word] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                accumulator = cute.make_rmem_tensor((8,), Float32)
+                for peer_index in cutlass.range_constexpr(self._world_size):
+                    peer = (self._rank + peer_index) % self._world_size
+                    self._accumulate_words(
+                        accumulator,
+                        incoming[peer, 0],
+                        incoming[peer, 1],
+                        incoming[peer, 2],
+                        incoming[peer, 3],
+                        peer_index == 0,
+                    )
+                result = cute.make_rmem_tensor((4,), Uint32)
+                for word in cutlass.range_constexpr(4):
+                    result[word] = pack_f32x2_to_bf16x2(
+                        accumulator[word * 2], accumulator[word * 2 + 1]
+                    )
+                st_global_v4_u32(
+                    output_base + Int64(gidx) * Int64(16),
+                    result[0],
+                    result[1],
+                    result[2],
+                    result[3],
+                )
+                self._publish_bf16_words(
+                    mcast_send + Int64(off) * Int64(16), result
+                )
+                for peer in cutlass.range_constexpr(self._world_size):
+                    if cutlass.const_expr(peer != self._rank):
+                        addr = local_base + (
+                            Int64(peer) * plain_capacity_packs + Int64(gidx)
+                        ) * Int64(16)
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                off += stride
+
+            # Phase 3: Zero-division CTA-partitioned parallel poll of 8 owners' 1-hop HW mcast slots
+            # (threads with index >= my_len skip Phase 2 and start Phase 3 immediately!)
+            if Int32(gdim) >= Int32(8):
+                lane_step = Int32(bidx) & Int32(7)
+                sub_b = Int32(bidx) >> Int32(3)
+                sub_g = (Int32(gdim) + Int32(7) - lane_step) >> Int32(3)
+                sub_stride = sub_g * Int32(self._threads)
+                owner = (Int32(self._rank) + Int32(1) + lane_step) % Int32(self._world_size)
+                start = owner * part
+                end = size_packs if owner == Int32(self._world_size - 1) else start + part
+                recv_base = mcast_recv + Int64(owner) * group_stride
+                off = sub_b * Int32(self._threads) + Int32(tidx)
+                while start + off < end:
+                    addr = recv_base + Int64(off) * Int64(16)
+                    w = ld_relaxed_sys_global_v4_u32(addr)
+                    waiting = (
+                        ((w[0] & Uint32(0xFFFF)) == Uint32(0))
+                        | ((w[0] & Uint32(0xFFFF0000)) == Uint32(0))
+                        | ((w[1] & Uint32(0xFFFF)) == Uint32(0))
+                        | ((w[1] & Uint32(0xFFFF0000)) == Uint32(0))
+                        | ((w[2] & Uint32(0xFFFF)) == Uint32(0))
+                        | ((w[2] & Uint32(0xFFFF0000)) == Uint32(0))
+                        | ((w[3] & Uint32(0xFFFF)) == Uint32(0))
+                        | ((w[3] & Uint32(0xFFFF0000)) == Uint32(0))
+                    )
+                    while waiting:
+                        w = ld_relaxed_sys_global_v4_u32(addr)
+                        waiting = (
+                            ((w[0] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[0] & Uint32(0xFFFF0000)) == Uint32(0))
+                            | ((w[1] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[1] & Uint32(0xFFFF0000)) == Uint32(0))
+                            | ((w[2] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[2] & Uint32(0xFFFF0000)) == Uint32(0))
+                            | ((w[3] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[3] & Uint32(0xFFFF0000)) == Uint32(0))
+                        )
+                    st_global_v4_u32(
+                        output_base + Int64(start + off) * Int64(16),
+                        w[0],
+                        w[1],
+                        w[2],
+                        w[3],
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+                    off += sub_stride
+            else:
+                for step in cutlass.range_constexpr(1, self._world_size):
+                    owner = (self._rank + step) % self._world_size
+                    start = Int32(owner) * part
+                    end = size_packs if owner == self._world_size - 1 else start + part
+                    off = index
+                    while start + off < end:
+                        addr = (
+                            mcast_recv
+                            + Int64(owner) * group_stride
+                            + Int64(off) * Int64(16)
+                        )
+                        w = ld_relaxed_sys_global_v4_u32(addr)
+                        waiting = (
+                            ((w[0] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[0] & Uint32(0xFFFF0000)) == Uint32(0))
+                            | ((w[1] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[1] & Uint32(0xFFFF0000)) == Uint32(0))
+                            | ((w[2] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[2] & Uint32(0xFFFF0000)) == Uint32(0))
+                            | ((w[3] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((w[3] & Uint32(0xFFFF0000)) == Uint32(0))
+                        )
+                        while waiting:
+                            w = ld_relaxed_sys_global_v4_u32(addr)
+                            waiting = (
+                                ((w[0] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((w[0] & Uint32(0xFFFF0000)) == Uint32(0))
+                                | ((w[1] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((w[1] & Uint32(0xFFFF0000)) == Uint32(0))
+                                | ((w[2] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((w[2] & Uint32(0xFFFF0000)) == Uint32(0))
+                                | ((w[3] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((w[3] & Uint32(0xFFFF0000)) == Uint32(0))
+                            )
+                        st_global_v4_u32(
+                            output_base + Int64(start + off) * Int64(16),
+                            w[0],
+                            w[1],
+                            w[2],
+                            w[3],
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        off += stride
         elif cutlass.const_expr(
             self._transport
             in ("remote_push_full", "remote_push_rsag", "remote_push_rsag_side")

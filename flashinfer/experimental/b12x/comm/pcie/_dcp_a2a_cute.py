@@ -37,13 +37,23 @@ from ._dcp_cute_common import (
 )
 from ._cute_intrinsics import (
     float_order_key,
+    ld_acquire_sys_global_v4_u32,
+    ld_relaxed_sys_global_v4_u32,
     redux_max_u32,
     ld_generic_f32,
     ld_relaxed_gpu_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
+    st_relaxed_sys_global_v4_u32,
+    st_release_sys_global_v4_u32,
     unpack_bf16x2,
     unpack_f16x2,
+)
+from ._mcast_pex88096 import (
+    DCP_FLAG_OFFSET,
+    DCP_SLOT_BYTES,
+    MCAST_GROUP_BYTES,
+    mcast_enabled,
 )
 
 
@@ -132,7 +142,7 @@ def gather_island_argument(topology):
     """The ``island`` argument of the gather launchers for a plan's ``gather_topology``."""
     if topology == "island":
         return True
-    return topology if topology == "side-entry" else False
+    return topology if topology in ("side-entry", "mcast") else False
 
 
 def pair_gather_roles(rank: int) -> dict:
@@ -2054,6 +2064,107 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             tile += warp_stride
 
     @cute.jit
+    def _gather_mcast(
+        self,
+        local_input,
+        output,
+        staging,
+        batch,
+        local_packs,
+        gdim,
+    ):
+        """1-hop PEX88096 hardware PCIe multicast all_gather_heads for world 9.
+
+        Each CTA ``bidx`` multicasts its strided subset of ``total_packs = batch * local_packs``
+        into ``mcast_send + slot_off``, issues one 1-hop release multicast flag at
+        ``DCP_FLAG_OFFSET + bidx * 16``, acquires all 8 peers' flags in local VRAM, and copies
+        all 9 ranks' slices directly from local GDDR7 into ``output``. Uses a single process-wide
+        monotonic generation counter at ``staging[11]`` across all DCP channel instances.
+        """
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        mcast_state = Int64(staging[11].toint())
+        gen = ld_relaxed_gpu_u32(mcast_state)
+        slot_off = Int64(gen % Uint32(2)) * Int64(DCP_SLOT_BYTES)
+        mcast_send = Int64(staging[9].toint()) + slot_off
+        mcast_recv = Int64(staging[10].toint()) + slot_off
+        expected_gen = gen + Uint32(2)
+
+        total_packs = batch * local_packs
+        stride = Int32(gdim) * Int32(self._threads)
+        input_base = Int64(local_input.toint())
+        output_base = Int64(output.toint())
+
+        p = Int32(bidx) * Int32(self._threads) + Int32(tidx)
+        while p < total_packs:
+            v = ld_global_v4_u32(input_base + Int64(p) * Int64(16))
+            st_relaxed_sys_global_v4_u32(
+                mcast_send + Int64(p) * Int64(16), v[0], v[1], v[2], v[3]
+            )
+            p += stride
+
+        cute.arch.sync_threads()
+        flag_off = Int64(DCP_FLAG_OFFSET) + Int64(bidx) * Int64(16)
+        if Int32(tidx) == Int32(0):
+            st_release_sys_global_v4_u32(
+                mcast_send + flag_off,
+                expected_gen,
+                expected_gen,
+                expected_gen,
+                expected_gen,
+            )
+        if Int32(tidx) < Int32(self._world_size) and Int32(tidx) != Int32(self._rank):
+            peer_flag = (
+                mcast_recv
+                + Int64(tidx) * Int64(MCAST_GROUP_BYTES)
+                + flag_off
+            )
+            w = ld_relaxed_sys_global_v4_u32(peer_flag)
+            waiting = (
+                (w[0] ^ expected_gen)
+                | (w[1] ^ expected_gen)
+                | (w[2] ^ expected_gen)
+                | (w[3] ^ expected_gen)
+            )
+            while waiting != Uint32(0):
+                w = ld_relaxed_sys_global_v4_u32(peer_flag)
+                waiting = (
+                    (w[0] ^ expected_gen)
+                    | (w[1] ^ expected_gen)
+                    | (w[2] ^ expected_gen)
+                    | (w[3] ^ expected_gen)
+                )
+            ld_acquire_sys_global_v4_u32(peer_flag)
+        cute.arch.sync_threads()
+
+        for peer in cutlass.range_constexpr(self._world_size):
+            p = Int32(bidx) * Int32(self._threads) + Int32(tidx)
+            while p < total_packs:
+                batch_index = p // local_packs
+                pack = p - batch_index * local_packs
+                output_pack = (
+                    Int64(batch_index) * Int64(self._world_size) + Int64(peer)
+                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(peer == self._rank):
+                    src_addr = input_base + Int64(p) * Int64(16)
+                else:
+                    src_addr = (
+                        mcast_recv
+                        + Int64(peer) * Int64(MCAST_GROUP_BYTES)
+                        + Int64(p) * Int64(16)
+                    )
+                _copy_16b_addr(src_addr, output_base + output_pack * Int64(16))
+                p += stride
+
+        cute.arch.sync_threads()
+        if Int32(tidx) == Int32(0):
+            _a2a_graph_epoch_arrive(
+                mcast_state,
+                mcast_state + Int64(4),
+                Uint32(gdim),
+            )
+
+    @cute.jit
     def gather(
         self,
         local_input,
@@ -2066,6 +2177,20 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         slot_delta_256b,
         gdim,
     ):
+        local_packs = local_heads * packs_per_head
+        if cutlass.const_expr(
+            getattr(self, "_gather_routes", None) == "mcast"
+            and self._world_size == 9
+        ):
+            self._gather_mcast(
+                local_input,
+                output,
+                staging,
+                batch,
+                local_packs,
+                gdim,
+            )
+            return
         (
             staging0,
             staging1,
@@ -2115,7 +2240,6 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             32
         )
         warp_stride = Int32(gdim) * Int32(self._warps_per_block)
-        local_packs = local_heads * packs_per_head
         tiles_per_rank = (local_packs + Int32(31)) // Int32(32)
         if cutlass.const_expr(self._world_size == 2):
             tiles = batch * tiles_per_rank
@@ -2468,11 +2592,13 @@ class _AllGatherPairLaunch(_DCPA2ABase):
         kimi_topk: bool,
         push: bool = False,
         side_entry: bool = False,
+        mcast: bool = False,
     ) -> None:
         super().__init__(world_size, rank, threads, device_slot_selection)
         self._kimi_topk = bool(kimi_topk)
         self._push = bool(push)
-        self._pair_acquire = world_size == 9 and kimi_topk and push and side_entry
+        self._mcast = bool(mcast) and bool(push) and int(world_size) == 9
+        self._pair_acquire = world_size == 9 and kimi_topk and push and side_entry and not self._mcast
         if self._pair_acquire:
             index = PAIR_PUSH_ORDER.index(rank)
             self._push_peers = PAIR_PUSH_ORDER[index + 1:] + PAIR_PUSH_ORDER[:index]
@@ -2665,14 +2791,35 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             push_row_index, _, _ = cute.arch.block_idx()
             push_row = Int32(push_row_index)
         slot_offset = Int64(0)
-        if cutlass.const_expr(self._device_slot_selection):
+        mcast_recv = Int64(0)
+        mcast_state = Int64(0)
+        if cutlass.const_expr(self._mcast):
+            mcast_state = Int64(staging[11].toint())
+            mcast_gen = ld_relaxed_gpu_u32(mcast_state)
+            mcast_slot_off = Int64(mcast_gen % Uint32(2)) * Int64(DCP_SLOT_BYTES)
+            mcast_send = Int64(staging[9].toint()) + mcast_slot_off
+            mcast_recv = Int64(staging[10].toint()) + mcast_slot_off
+            self._push_exchange_mcast(
+                local_first,
+                local_second,
+                output_first,
+                output_second,
+                mcast_send,
+                mcast_recv,
+                mcast_gen + Uint32(2),
+                first_packs,
+                second_packs,
+            )
+        elif cutlass.const_expr(self._device_slot_selection):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
             slot = generation % Uint32(2)
             slot_offset = Int64(slot) * Int64(slot_delta_256b) * Int64(_SLOT_ALIGNMENT)
         combined_packs = first_packs + second_packs
-        if cutlass.const_expr(self._push):
+        if cutlass.const_expr(self._mcast):
+            pass
+        elif cutlass.const_expr(self._push):
             self._push_exchange(
                 local_first,
                 local_second,
@@ -2854,6 +3001,22 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                                 source_base = Int64(push_row) * Int64(second_packs)
                             else:
                                 source_base = Int64(0)
+                            source_address = Int64(
+                                (
+                                    source_words + (source_base + Int64(pack)) * Int64(4)
+                                ).toint()
+                            )
+                        elif cutlass.const_expr(self._mcast):
+                            source_address = (
+                                mcast_recv
+                                + Int64(source) * Int64(MCAST_GROUP_BYTES)
+                                + (
+                                    Int64(push_row) * Int64(first_packs + second_packs)
+                                    + Int64(first_packs)
+                                    + Int64(pack)
+                                )
+                                * Int64(16)
+                            )
                         elif cutlass.const_expr(self._push):
                             # Pushed rows live in this rank's own staging:
                             # [row][source slot (peers only)][first|second].
@@ -2864,16 +3027,21 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                                 Int64(push_row) * Int64(self._world_size - 1)
                                 + Int64(source if source < self._rank else source - 1)
                             ) * Int64(first_packs + second_packs) + Int64(first_packs)
+                            source_address = Int64(
+                                (
+                                    source_words + (source_base + Int64(pack)) * Int64(4)
+                                ).toint()
+                            )
                         else:
                             source_words = self._staging_words(
                                 staging[source] + slot_offset
                             )
                             source_base = Int64(first_packs)
-                        source_address = Int64(
-                            (
-                                source_words + (source_base + Int64(pack)) * Int64(4)
-                            ).toint()
-                        )
+                            source_address = Int64(
+                                (
+                                    source_words + (source_base + Int64(pack)) * Int64(4)
+                                ).toint()
+                            )
                 word0, word1, word2, word3 = ld_global_v4_u32(source_address)
                 # router_pack counts packs in rank-major order, so multiplying
                 # it by four yields the first global expert index in the pack
@@ -3031,7 +3199,16 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                         output_ids + row_out + Int64(selected), selected_ids[selected]
                     )
 
-        if cutlass.const_expr(self._device_slot_selection):
+        if cutlass.const_expr(self._mcast):
+            cute.arch.sync_threads()
+            if Int32(tidx) == Int32(0):
+                push_grid, _, _ = cute.arch.grid_dim()
+                _a2a_graph_epoch_arrive(
+                    mcast_state,
+                    mcast_state + Int64(4),
+                    Uint32(push_grid),
+                )
+        elif cutlass.const_expr(self._device_slot_selection):
             if Int32(tidx) == Int32(0):
                 self_signal = signals[self._rank]
                 if cutlass.const_expr(self._push):
@@ -3047,6 +3224,158 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                         (self_signal + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                         Uint32(1),
                     )
+
+    @cute.jit
+    def _push_exchange_mcast(
+        self,
+        local_first,
+        local_second,
+        output_first,
+        output_second,
+        mcast_send,
+        mcast_recv,
+        expected_gen,
+        first_packs,
+        second_packs,
+    ):
+        """One CTA per row: 1-hop PEX88096 hardware PCIe multicast paired exchange."""
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        row = Int32(bidx)
+        combined_packs = first_packs + second_packs
+        row_base_packs = Int64(row) * Int64(combined_packs)
+
+        linear = Int32(tidx)
+        while linear < combined_packs:
+            source_address = Int64(
+                (
+                    local_first
+                    + (Int64(row) * Int64(first_packs) + Int64(linear)) * Int64(4)
+                ).toint()
+            )
+            if linear >= first_packs:
+                source_address = Int64(
+                    (
+                        local_second
+                        + (
+                            Int64(row) * Int64(second_packs)
+                            + Int64(linear - first_packs)
+                        )
+                        * Int64(4)
+                    ).toint()
+                )
+            values = ld_global_v4_u32(source_address)
+            st_relaxed_sys_global_v4_u32(
+                mcast_send + (row_base_packs + Int64(linear)) * Int64(16),
+                values[0],
+                values[1],
+                values[2],
+                values[3],
+            )
+            linear += Int32(self._threads)
+
+        cute.arch.sync_threads()
+        flag_off = Int64(DCP_FLAG_OFFSET) + Int64(row) * Int64(16)
+        if Int32(tidx) == Int32(0):
+            st_release_sys_global_v4_u32(
+                mcast_send + flag_off,
+                expected_gen,
+                expected_gen,
+                expected_gen,
+                expected_gen,
+            )
+        if Int32(tidx) < Int32(self._world_size) and Int32(tidx) != Int32(self._rank):
+            peer_flag = (
+                mcast_recv
+                + Int64(tidx) * Int64(MCAST_GROUP_BYTES)
+                + flag_off
+            )
+            w = ld_relaxed_sys_global_v4_u32(peer_flag)
+            waiting = (
+                (w[0] ^ expected_gen)
+                | (w[1] ^ expected_gen)
+                | (w[2] ^ expected_gen)
+                | (w[3] ^ expected_gen)
+            )
+            while waiting != Uint32(0):
+                w = ld_relaxed_sys_global_v4_u32(peer_flag)
+                waiting = (
+                    (w[0] ^ expected_gen)
+                    | (w[1] ^ expected_gen)
+                    | (w[2] ^ expected_gen)
+                    | (w[3] ^ expected_gen)
+                )
+            ld_acquire_sys_global_v4_u32(peer_flag)
+        cute.arch.sync_threads()
+
+        row_first = Int32(self._world_size) * first_packs
+        output_row_first = row_first
+        if cutlass.const_expr(self._kimi_topk):
+            output_row_first = Int32(_KIMI_LATENT_PACKS)
+            if row_first > output_row_first:
+                row_first = output_row_first
+        linear = Int32(tidx)
+        while linear < row_first:
+            source_rank = linear // first_packs
+            pack = linear - source_rank * first_packs
+            source_address = Int64(
+                (
+                    local_first
+                    + (Int64(row) * Int64(first_packs) + Int64(pack)) * Int64(4)
+                ).toint()
+            )
+            for source in cutlass.range_constexpr(self._world_size):
+                if cutlass.const_expr(source != self._rank):
+                    if source_rank == Int32(source):
+                        source_address = (
+                            mcast_recv
+                            + Int64(source) * Int64(MCAST_GROUP_BYTES)
+                            + (row_base_packs + Int64(pack)) * Int64(16)
+                        )
+            _copy_16b_addr(
+                source_address,
+                Int64(
+                    (
+                        output_first
+                        + (Int64(row) * Int64(output_row_first) + Int64(linear))
+                        * Int64(4)
+                    ).toint()
+                ),
+            )
+            linear += Int32(self._threads)
+
+        if cutlass.const_expr(not self._kimi_topk):
+            row_second = Int32(self._world_size) * second_packs
+            linear = Int32(tidx)
+            while linear < row_second:
+                source_rank = linear // second_packs
+                pack = linear - source_rank * second_packs
+                source_address = Int64(
+                    (
+                        local_second
+                        + (Int64(row) * Int64(second_packs) + Int64(pack)) * Int64(4)
+                    ).toint()
+                )
+                for source in cutlass.range_constexpr(self._world_size):
+                    if cutlass.const_expr(source != self._rank):
+                        if source_rank == Int32(source):
+                            source_address = (
+                                mcast_recv
+                                + Int64(source) * Int64(MCAST_GROUP_BYTES)
+                                + (row_base_packs + Int64(first_packs) + Int64(pack))
+                                * Int64(16)
+                            )
+                _copy_16b_addr(
+                    source_address,
+                    Int64(
+                        (
+                            output_second
+                            + (Int64(row) * Int64(row_second) + Int64(linear))
+                            * Int64(4)
+                        ).toint()
+                    ),
+                )
+                linear += Int32(self._threads)
 
 
     @cute.jit
@@ -3345,7 +3674,7 @@ class _KimiTopK16Launch:
 
 
 def _pad_ptrs(values: Sequence[int], world_size: int) -> tuple[int, ...]:
-    if len(values) != world_size:
+    if not (world_size <= len(values) <= _MAX_RANKS):
         raise ValueError("pointer bundle does not match DCP world size")
     padded = [int(value) for value in values]
     padded.extend([padded[-1]] * (_MAX_RANKS - len(padded)))
@@ -3607,8 +3936,8 @@ def _get_compiled_all_gather_heads(
     """Compile and retain one all-gather-heads launcher specialization."""
     if island and int(world_size) not in (8, 9):
         raise ValueError("island all_gather_heads requires world_size 8 or 9")
-    if isinstance(island, str) and (island != "side-entry" or int(world_size) != 9):
-        raise ValueError("the side-entry gather is the one named route design, for world_size 9")
+    if isinstance(island, str) and (island not in ("side-entry", "mcast") or int(world_size) != 9):
+        raise ValueError("named route designs ('side-entry', 'mcast') require world_size 9")
     launch = _AllGatherHeadsLaunch(
         world_size,
         rank,
@@ -3699,6 +4028,7 @@ def _pair_launcher_key(
     kimi_topk: bool,
     push: bool = False,
     side_entry: bool = False,
+    mcast: bool = False,
 ) -> tuple[object, ...]:
     """Return the cache key for a paired all-gather launcher."""
     key = (
@@ -3708,6 +4038,8 @@ def _pair_launcher_key(
         bool(device_slot_selection),
         bool(kimi_topk),
     )
+    if push and mcast and int(world_size) == 9:
+        return key + ("tp9_mcast",)
     if push and world_size == 9 and kimi_topk and side_entry:
         return key + ("tp9_balanced_push_acquire",)
     return key + ("push",) if push else key
@@ -3721,6 +4053,7 @@ def is_all_gather_pair_prepared(
     kimi_topk: bool = False,
     push: bool | None = None,
     side_entry: bool | None = None,
+    mcast: bool | None = None,
 ) -> bool:
     return (
         _pair_launcher_key(
@@ -3731,6 +4064,7 @@ def is_all_gather_pair_prepared(
             kimi_topk,
             pair_push_enabled() if push is None else push,
             gather_island_design(world_size) == "side-entry" if side_entry is None else side_entry,
+            mcast_enabled(world_size) if mcast is None else mcast,
         )
         in _PREPARED_PAIR_LAUNCHERS
     )
@@ -3745,6 +4079,7 @@ def _get_compiled_all_gather_pair(
     kimi_topk: bool = False,
     push: bool = False,
     side_entry: bool = False,
+    mcast: bool = False,
 ) -> Callable:
     """Compile and retain one paired all-gather launcher specialization."""
     launch = _AllGatherPairLaunch(
@@ -3755,6 +4090,7 @@ def _get_compiled_all_gather_pair(
         kimi_topk,
         push,
         side_entry,
+        mcast,
     )
     key = _pair_launcher_key(
         world_size,
@@ -3764,6 +4100,7 @@ def _get_compiled_all_gather_pair(
         kimi_topk,
         push,
         side_entry,
+        mcast,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -4036,6 +4373,7 @@ def all_gather_pair(
     slot_delta_256b = _slot_delta_256b(slot_delta_bytes)
     if launcher is None:
         push = pair_push_enabled()
+        use_mcast = push and mcast_enabled(world_size)
         launcher = _get_compiled_all_gather_pair(
             world_size,
             rank,
@@ -4043,9 +4381,11 @@ def all_gather_pair(
             device_slot_selection,
             False,
             push,
+            False,
+            use_mcast,
         )
         if not device_slot_selection:
-            _get_compiled_all_gather_pair(world_size, rank, threads, True, False, push)
+            _get_compiled_all_gather_pair(world_size, rank, threads, True, False, push, False, use_mcast)
     launcher(
         local_first_ptr,
         local_second_ptr,
@@ -4084,7 +4424,8 @@ def all_gather_pair_kimi_topk(
     slot_delta_256b = _slot_delta_256b(slot_delta_bytes)
     if launcher is None:
         push = pair_push_enabled()
-        side_entry = gather_island_design(world_size) == "side-entry"
+        use_mcast = push and mcast_enabled(world_size)
+        side_entry = False if use_mcast else gather_island_design(world_size) == "side-entry"
         launcher = _get_compiled_all_gather_pair(
             world_size,
             rank,
@@ -4093,9 +4434,10 @@ def all_gather_pair_kimi_topk(
             True,
             push,
             side_entry,
+            use_mcast,
         )
         if not device_slot_selection:
-            _get_compiled_all_gather_pair(world_size, rank, 512, True, True, push, side_entry)
+            _get_compiled_all_gather_pair(world_size, rank, 512, True, True, push, side_entry, use_mcast)
     launcher(
         local_down_ptr,
         local_router_ptr,

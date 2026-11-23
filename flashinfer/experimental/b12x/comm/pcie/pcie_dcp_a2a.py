@@ -678,6 +678,10 @@ class PCIeDCPA2A:
             device=device_obj,
             exchange_group=exchange_group,
         )
+        from ._mcast_pex88096 import get_or_create_mcast_context, mcast_enabled
+
+        if mcast_enabled(world_size):
+            get_or_create_mcast_context(exchange_group, device_obj)
 
         supplied_ipc = ipc
 
@@ -1157,6 +1161,25 @@ class PCIeDCPA2A:
         )
         return out
 
+    def _staging_ptrs_for_launch(self, slot: int) -> tuple[int, ...]:
+        ptrs = self._staging_ptrs[slot]
+        if self.world_size == 9:
+            from ._mcast_pex88096 import (
+                DCP_REGION_OFFSET,
+                MCAST_STATE_OFFSET,
+                active_mcast_context,
+            )
+
+            mcast = active_mcast_context()
+            if mcast is not None:
+                return (
+                    *ptrs,
+                    mcast.send_base + DCP_REGION_OFFSET,
+                    mcast.recv_va + DCP_REGION_OFFSET,
+                    mcast.recv_va + MCAST_STATE_OFFSET,
+                )
+        return ptrs
+
     def _launch_all_gather_heads(
         self,
         local_input: torch.Tensor,
@@ -1177,7 +1200,7 @@ class PCIeDCPA2A:
                 threads=threads,
                 local_input_ptr=local_input.data_ptr(),
                 output_ptr=out.data_ptr(),
-                staging_ptrs=self._staging_ptrs[slot],
+                staging_ptrs=self._staging_ptrs_for_launch(slot),
                 signal_ptrs=self._signal_ptrs,
                 batch=int(local_input.shape[0]),
                 local_heads=self.heads_per_rank,
@@ -1297,6 +1320,8 @@ class PCIeDCPA2A:
                 True,
                 False,
                 _state_pair_push(state),
+                False,
+                _state_gather_island(state) == "mcast",
             ):
                 raise RuntimeError(
                     "cold PCIe DCP paired gather CUDA graph capture is not "
@@ -1345,7 +1370,7 @@ class PCIeDCPA2A:
                 local_second_ptr=local_second.data_ptr(),
                 output_first_ptr=out_first.data_ptr(),
                 output_second_ptr=out_second.data_ptr(),
-                staging_ptrs=self._staging_ptrs[slot],
+                staging_ptrs=self._staging_ptrs_for_launch(slot),
                 signal_ptrs=self._signal_ptrs,
                 batch=int(local_first.shape[0]),
                 first_row_bytes=int(local_first.shape[1]) * local_first.element_size(),
@@ -1520,7 +1545,7 @@ class PCIeDCPA2A:
                 output_down_ptr=out_down.data_ptr(),
                 topk_weights_ptr=topk_weights.data_ptr(),
                 topk_ids_ptr=topk_ids.data_ptr(),
-                staging_ptrs=self._staging_ptrs[slot],
+                staging_ptrs=self._staging_ptrs_for_launch(slot),
                 signal_ptrs=self._signal_ptrs,
                 device_slot_selection=device_slot_selection,
                 slot_delta_bytes=self._slot_bytes if slot == 0 else -self._slot_bytes,

@@ -257,15 +257,26 @@ class _DmaExecutionState:
         self.run_reduce_scatter(inp, out=out)
 
     def run_gather(self, slots):
-        """Ring all-gather into the runtime's gather_slots view; release_gather ends it."""
+        """Ring/multicast all-gather into the runtime's gather_slots view; release_gather ends it."""
         self.require_runtime(self.runtime)
         torch.cuda.set_device(self.runtime.device)
-        self.runtime._run_gather(self.runtime._gather_segment_bytes(slots),
-                                 pieces=self.query.call.get("gather_pieces"))
+        use_mcast = (
+            getattr(self.runtime, "_mcast", None) is not None
+            and slots.data_ptr() == self.runtime._mcast.recv_va
+        )
+        self.runtime._run_gather(
+            self.runtime._gather_segment_bytes(slots),
+            pieces=self.query.call.get("gather_pieces"),
+            use_mcast=use_mcast,
+        )
         return slots
 
     def release_gather(self) -> None:
-        self.runtime._release_gather()
+        use_mcast = (
+            getattr(self.runtime, "_mcast", None) is not None
+            and self.runtime._gather_uses_mcast_for_query(self.query)
+        )
+        self.runtime._release_gather(use_mcast=use_mcast)
 
     def prime_gather(self, slots) -> None:
         """Load the channel's kernels before the first gather waits on a flag, then gather once."""

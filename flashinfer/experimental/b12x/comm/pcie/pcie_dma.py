@@ -510,6 +510,29 @@ class PCIeDmaAllReduce:
             self._tree_events = {pieces: [] for pieces in TREE_PIECES}
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
+        self._mcast = None
+        if self._tree is None:
+            from ._mcast_pex88096 import get_or_create_mcast_context, mcast_enabled
+
+            if mcast_enabled(self.world_size):
+                self._mcast = get_or_create_mcast_context(exchange_group, self.device)
+                self._mc_send_counters = torch.zeros(
+                    16, dtype=torch.int32, device=self.device
+                )
+                self._mc_wait_counters = torch.zeros(
+                    self.world_size * 16, dtype=torch.int32, device=self.device
+                )
+                self._mc_recv_stream = torch.cuda.Stream(
+                    device=self.device, priority=hi_prio
+                )
+                self._mc_recv_copy_stream = torch.cuda.Stream(
+                    device=self.device, priority=ce_prio
+                )
+                self._mc_copied = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+                self._mc_arrived = [
+                    torch.cuda.Event() for _ in range(self.world_size * MAX_PIECES)
+                ]
+                self._mc_gather_copied = torch.cuda.Event()
         self.min_bytes = 0
         wire_modes = {
             "i8": "int8-ag",
@@ -532,6 +555,24 @@ class PCIeDmaAllReduce:
 
     def _scratch_ptr(self, rank: int, step: int) -> int:
         return self._scratch_base[rank] + step * self.shard_capacity
+
+    def _mc_send_flag_ptr(self, slot: int) -> int:
+        from ._mcast_pex88096 import DMA_FLAG_OFFSET
+
+        return self._mcast.send_base + DMA_FLAG_OFFSET + int(slot) * FLAG_STRIDE
+
+    def _mc_recv_flag_ptr(self, peer: int, slot: int) -> int:
+        from ._mcast_pex88096 import DMA_FLAG_OFFSET, MCAST_GROUP_BYTES
+
+        return (
+            self._mcast.recv_va
+            + int(peer) * MCAST_GROUP_BYTES
+            + DMA_FLAG_OFFSET
+            + int(slot) * FLAG_STRIDE
+        )
+
+    def _mc_wait_counter_ptr(self, peer: int, slot: int) -> int:
+        return self._mc_wait_counters.data_ptr() + (int(peer) * 16 + int(slot)) * 4
 
     def _pick_pieces(
         self, shard_elems: int, shard_bytes: int, shape: tuple[int, ...] | None = None
@@ -1319,6 +1360,17 @@ class PCIeDmaAllReduce:
             def slot(step_k: int, p: int) -> int:
                 return step_k * pieces + p
 
+            from ._mcast_pex88096 import DMA_MAX_PAYLOAD_BYTES, MCAST_GROUP_BYTES
+
+            use_mcast_ag = (
+                self._mcast is not None
+                and not reduce_scatter_only
+                and mid_mode == "fp32"
+                and total_shard_elems <= 450_000
+                and shard_elems * 2 <= DMA_MAX_PAYLOAD_BYTES
+            )
+            step_count = (world - 1) if use_mcast_ag else total_steps
+
             self._input_ready.record(main)
             copy_stream.wait_event(self._input_ready)
             if ag_copy_stream is not copy_stream:
@@ -1326,8 +1378,12 @@ class PCIeDmaAllReduce:
             flag_stream.wait_event(self._input_ready)
             if ring_stream is not main:
                 ring_stream.wait_event(self._input_ready)
+            if use_mcast_ag:
+                self._ag_flag_stream.wait_event(self._input_ready)
+                self._mc_recv_stream.wait_event(self._input_ready)
+                self._mc_recv_copy_stream.wait_event(self._input_ready)
 
-            for k in range(total_steps):
+            for k in range(step_count):
                 reduce_phase = k < world - 1
                 if reduce_scatter_only:
                     send_chunk = (rank - 1 - k) % world
@@ -1404,6 +1460,21 @@ class PCIeDmaAllReduce:
                                 wait=wait,
                             )
                             add_done[p].record(ring_stream)
+                        if use_mcast_ag and k == world - 2:
+                            with torch.cuda.stream(ag_copy_stream):
+                                ag_copy_stream.wait_event(add_done[p])
+                                kernels.dma_copy(
+                                    self._mcast.send_base + p * bf16_piece_bytes,
+                                    out_chunk_ptr(recv_chunk, p),
+                                    bf16_piece_bytes,
+                                )
+                                self._mc_copied[p].record(ag_copy_stream)
+                            with torch.cuda.stream(self._ag_flag_stream):
+                                self._ag_flag_stream.wait_event(self._mc_copied[p])
+                                kernels.dma_set_flag(
+                                    self._mc_send_flag_ptr(2 + p),
+                                    self._counter_ptr(self._mc_send_counters, 2 + p),
+                                )
                     elif ag_arrived is not None:
                         wire_in = scratch_ptr(rank, k, p, bf16_piece_bytes)
                         ag_idx = (k - (world - 1)) * pieces + p
@@ -1432,12 +1503,64 @@ class PCIeDmaAllReduce:
                             )
                             add_done[p].record(ring_stream)
 
-            with torch.cuda.stream(ring_stream):
-                ring_stream.wait_stream(copy_stream)
-                if ag_copy_stream is not copy_stream:
+            if use_mcast_ag:
+                with torch.cuda.stream(self._mc_recv_stream):
+                    for p in range(pieces):
+                        for peer in range(world):
+                            if peer == rank:
+                                continue
+                            kernels.dma_wait_flag(
+                                self._mc_recv_flag_ptr(peer, 2 + p),
+                                self._mc_wait_counter_ptr(peer, 2 + p),
+                            )
+                            self._mc_arrived[peer * MAX_PIECES + p].record(self._mc_recv_stream)
+                with torch.cuda.stream(self._mc_recv_copy_stream):
+                    for p in range(pieces):
+                        if in_base == out_base:
+                            self._mc_recv_copy_stream.wait_event(add_done[p])
+                            self._mc_recv_copy_stream.wait_event(copied[slot(0, p)])
+                        for peer in range(world):
+                            if peer == rank:
+                                continue
+                            peer_owner_chunk = (peer + 1) % world
+                            self._mc_recv_copy_stream.wait_event(
+                                self._mc_arrived[peer * MAX_PIECES + p]
+                            )
+                            mc_src = (
+                                self._mcast.recv_va
+                                + peer * MCAST_GROUP_BYTES
+                                + p * bf16_piece_bytes
+                            )
+                            kernels.dma_copy(
+                                out_chunk_ptr(peer_owner_chunk, p),
+                                mc_src,
+                                bf16_piece_bytes,
+                            )
+                with torch.cuda.stream(ring_stream):
+                    ring_stream.wait_stream(copy_stream)
+                    ring_stream.wait_stream(flag_stream)
                     ring_stream.wait_stream(ag_copy_stream)
-                ring_stream.wait_stream(flag_stream)
-                self._exchange_done_flag(kernels, prv, rank, done_slot)
+                    ring_stream.wait_stream(self._ag_flag_stream)
+                    ring_stream.wait_stream(self._mc_recv_stream)
+                    ring_stream.wait_stream(self._mc_recv_copy_stream)
+                    kernels.dma_set_flag(
+                        self._mc_send_flag_ptr(10),
+                        self._counter_ptr(self._mc_send_counters, 10),
+                    )
+                    for peer in range(world):
+                        if peer == rank:
+                            continue
+                        kernels.dma_wait_flag(
+                            self._mc_recv_flag_ptr(peer, 10),
+                            self._mc_wait_counter_ptr(peer, 10),
+                        )
+            else:
+                with torch.cuda.stream(ring_stream):
+                    ring_stream.wait_stream(copy_stream)
+                    if ag_copy_stream is not copy_stream:
+                        ring_stream.wait_stream(ag_copy_stream)
+                    ring_stream.wait_stream(flag_stream)
+                    self._exchange_done_flag(kernels, prv, rank, done_slot)
             if ring_stream is not main:
                 main.wait_stream(ring_stream)
         return out
@@ -1451,11 +1574,11 @@ class PCIeDmaAllReduce:
     def gather_slots(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         """This rank's view of an all-gather of one `shape` segment per rank.
 
-        The result is `[world, *shape]` over the channel's scratch. Slot `s` holds the segment
-        of rank `gather_rank(s)`, which is `(rank + 1 + s) % world`: the ranks in ring order
-        from this rank's successor, so the last slot is this rank's own segment. The caller
-        writes that slot, runs `all_gather`, reads every slot and then calls `release_gather`.
-        Until the release no reduction or gather may start on the channel.
+        The result is `[world, *shape]` over the channel's scratch (or the PEX88096 hardware
+        multicast receive window when enabled and the segment fits). Call `gather_slot_layout(slots)`
+        for `(first_rank, own_slot)`: slot `s` holds rank `(first_rank + s) % world`, and the
+        caller writes `slots[own_slot]`, runs `all_gather`, reads every slot, then calls
+        `release_gather`. Until release no reduction or gather may start on the channel.
         """
 
         elements = 1
@@ -1464,16 +1587,38 @@ class PCIeDmaAllReduce:
                 raise ValueError("an all-gather segment has a positive shape")
             elements *= extent
         itemsize = int(dtype.itemsize)
+        nbytes = elements * itemsize
         if (
             self._closed
             or self._tree is not None
-            or elements * itemsize > self.shard_capacity
-            or elements * itemsize % 16
+            or nbytes > self.shard_capacity
+            or nbytes % 16
             or self.shard_capacity % itemsize
         ):
             raise ValueError(
                 "an all-gather segment is a whole number of 16-byte packs within the "
                 "ring channel's shard capacity"
+            )
+        inner, step = [], 1
+        for extent in reversed(shape):
+            inner.append(step)
+            step *= extent
+        from ._mcast_pex88096 import DMA_MAX_PAYLOAD_BYTES, MCAST_GROUP_BYTES
+
+        if (
+            self._mcast is not None
+            and nbytes <= DMA_MAX_PAYLOAD_BYTES
+            and MCAST_GROUP_BYTES % itemsize == 0
+        ):
+            stride = MCAST_GROUP_BYTES // itemsize
+            flat = _device_view(
+                self._mcast.recv_va,
+                (self.world_size - 1) * stride + elements,
+                dtype,
+                self.device,
+            )
+            return torch.as_strided(
+                flat, (self.world_size, *shape), (stride, *reversed(inner))
             )
         stride = self.shard_capacity // itemsize
         flat = _device_view(
@@ -1482,21 +1627,42 @@ class PCIeDmaAllReduce:
             dtype,
             self.device,
         )
-        inner, step = [], 1
-        for extent in reversed(shape):
-            inner.append(step)
-            step *= extent
         return torch.as_strided(
             flat, (self.world_size, *shape), (stride, *reversed(inner))
         )
 
+    def gather_slot_layout(self, slots: torch.Tensor) -> tuple[int, int]:
+        """Return `(first_rank, own_slot)` for a tensor returned by `gather_slots`."""
+        if self._mcast is not None and slots.data_ptr() == self._mcast.recv_va:
+            return 0, self.rank
+        return (self.rank + 1) % self.world_size, self.world_size - 1
+
     def gather_rank(self, slot: int) -> int:
         """The rank whose segment `gather_slots` holds in `slot`."""
 
+        if self._mcast is not None:
+            return int(slot) % self.world_size
         return (self.rank + 1 + int(slot)) % self.world_size
 
+    def _gather_uses_mcast_for_query(self, query) -> bool:
+        if self._mcast is None:
+            return False
+        from ._mcast_pex88096 import DMA_MAX_PAYLOAD_BYTES
+
+        shape = query.call.get("shape")
+        dtype_name = query.call.get("dtype")
+        if not shape or not dtype_name:
+            return False
+        dtype = getattr(torch, str(dtype_name), None)
+        if dtype is None:
+            return False
+        elements = 1
+        for extent in shape:
+            elements *= int(extent)
+        return elements * dtype.itemsize <= DMA_MAX_PAYLOAD_BYTES
+
     def all_gather(self, slots: torch.Tensor, *, plan: Plan) -> torch.Tensor:
-        """Fill `slots`, a `gather_slots` view whose last slot the caller wrote."""
+        """Fill `slots`, a `gather_slots` view whose own slot the caller wrote."""
 
         state = require_prepared(plan, "comm.pcie", self.device)
         if not hasattr(state, "require_runtime") or not hasattr(state, "run_gather"):
@@ -1518,31 +1684,82 @@ class PCIeDmaAllReduce:
             slots.ndim < 2
             or slots.shape[0] != self.world_size
             or slots.device != self.device
-            or slots.data_ptr() != self._scratch_ptr(self.rank, 0)
+        ):
+            raise ValueError("all_gather takes the view gather_slots returned")
+        from ._mcast_pex88096 import DMA_MAX_PAYLOAD_BYTES, MCAST_GROUP_BYTES
+
+        nbytes = slots[0].numel() * slots.element_size()
+        if (
+            self._mcast is not None
+            and slots.data_ptr() == self._mcast.recv_va
+            and slots.stride(0) * slots.element_size() == MCAST_GROUP_BYTES
+        ):
+            if nbytes <= 0 or nbytes > DMA_MAX_PAYLOAD_BYTES or nbytes % 16:
+                raise ValueError("all_gather segment does not fit multicast window")
+            return nbytes
+        if (
+            slots.data_ptr() != self._scratch_ptr(self.rank, 0)
             or slots.stride(0) * slots.element_size() != self.shard_capacity
         ):
             raise ValueError("all_gather takes the view gather_slots returned")
-        nbytes = slots[0].numel() * slots.element_size()
         if nbytes <= 0 or nbytes > self.shard_capacity or nbytes % 16:
             raise ValueError("all_gather segment does not fit the channel")
         return nbytes
 
-    def _run_gather(self, nbytes: int, *, pieces: Optional[int] = None) -> None:
-        """Ring all-gather of the first `nbytes` of every rank's last scratch slot.
-
-        Scratch slot `s` of a rank is the home of rank `(rank + 1 + s) % world`'s segment. At
-        hop `j` every rank copies its slot `world - 1 - j` into the next rank's slot
-        `world - 2 - j`: its own segment first, then what the previous rank delivered one hop
-        earlier. After `world - 1` hops every slot is filled, and every link direction has
-        carried one copy at a time for the whole gather. A hop of a piece starts when that
-        piece arrived, which the previous rank's flag announces. Bytes are copied, never
-        converted. The closing handshake of a reduction is left to `_release_gather`, so the
-        caller reads its slots before a neighbour may write them again.
-        """
+    def _run_gather(
+        self,
+        nbytes: int,
+        *,
+        pieces: Optional[int] = None,
+        use_mcast: Optional[bool] = None,
+    ) -> None:
+        """All-gather of `nbytes` per rank via 1-hop CE HW multicast (when active) or ring."""
 
         if self._tree is not None or self._closed:
             raise ValueError("the ring all-gather needs an open ring channel")
+        from ._mcast_pex88096 import DMA_MAX_PAYLOAD_BYTES, MCAST_GROUP_BYTES
+
+        if use_mcast is None:
+            use_mcast = self._mcast is not None and nbytes <= DMA_MAX_PAYLOAD_BYTES
         world, rank = self.world_size, self.rank
+        kernels = self._kernels
+        main = torch.cuda.current_stream(self.device)
+        ring_stream = getattr(self, '_ring_stream', None) or main
+        copy_stream, flag_stream = self._copy_stream, self._flag_stream
+        if use_mcast:
+            if nbytes <= 0 or nbytes > DMA_MAX_PAYLOAD_BYTES or nbytes % 16:
+                raise ValueError("multicast all-gather segment out of bounds")
+            self._input_ready.record(main)
+            copy_stream.wait_event(self._input_ready)
+            flag_stream.wait_event(self._input_ready)
+            if ring_stream is not main:
+                ring_stream.wait_event(self._input_ready)
+            with torch.cuda.stream(copy_stream):
+                kernels.dma_copy(
+                    self._mcast.send_base,
+                    self._mcast.recv_va + rank * MCAST_GROUP_BYTES,
+                    nbytes,
+                )
+                self._mc_gather_copied.record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(self._mc_gather_copied)
+                kernels.dma_set_flag(
+                    self._mc_send_flag_ptr(0),
+                    self._counter_ptr(self._mc_send_counters, 0),
+                )
+            with torch.cuda.stream(ring_stream):
+                for peer in range(world):
+                    if peer == rank:
+                        continue
+                    kernels.dma_wait_flag(
+                        self._mc_recv_flag_ptr(peer, 0),
+                        self._mc_wait_counter_ptr(peer, 0),
+                    )
+                ring_stream.wait_stream(copy_stream)
+                ring_stream.wait_stream(flag_stream)
+            if ring_stream is not main:
+                main.wait_stream(ring_stream)
+            return
         nxt = (rank + 1) % world
         pieces = GATHER_PIECES if pieces is None else int(pieces)
         if (
@@ -1556,10 +1773,6 @@ class PCIeDmaAllReduce:
                 "shard capacity"
             )
         piece_bytes = nbytes // pieces
-        kernels = self._kernels
-        main = torch.cuda.current_stream(self.device)
-        ring_stream = getattr(self, '_ring_stream', None) or main
-        copy_stream, flag_stream = self._copy_stream, self._flag_stream
         arrived, copied = self._piece_events, self._copied_events
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
@@ -1598,8 +1811,8 @@ class PCIeDmaAllReduce:
         if ring_stream is not main:
             main.wait_stream(ring_stream)
 
-    def _release_gather(self) -> None:
-        """A reduction's closing handshake: this rank is done with its scratch, and waits for its successor."""
+    def _release_gather(self, *, use_mcast: bool = False) -> None:
+        """A reduction's closing handshake: this rank is done with its scratch, and waits for peers."""
 
         world, rank = self.world_size, self.rank
         done = FLAG_SLOTS - 2
@@ -1608,7 +1821,20 @@ class PCIeDmaAllReduce:
         if ring_stream is not main:
             ring_stream.wait_stream(main)
         with torch.cuda.stream(ring_stream):
-            self._exchange_done_flag(self._kernels, (rank - 1) % world, rank, done)
+            if use_mcast and self._mcast is not None:
+                self._kernels.dma_set_flag(
+                    self._mc_send_flag_ptr(1),
+                    self._counter_ptr(self._mc_send_counters, 1),
+                )
+                for peer in range(world):
+                    if peer == rank:
+                        continue
+                    self._kernels.dma_wait_flag(
+                        self._mc_recv_flag_ptr(peer, 1),
+                        self._mc_wait_counter_ptr(peer, 1),
+                    )
+            else:
+                self._exchange_done_flag(self._kernels, (rank - 1) % world, rank, done)
         if ring_stream is not main:
             main.wait_stream(ring_stream)
 

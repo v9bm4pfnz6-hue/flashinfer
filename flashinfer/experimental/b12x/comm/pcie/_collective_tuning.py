@@ -121,6 +121,8 @@ def _configs(query, device=None):
                 "remote_push_full",
                 "remote_push_rsag",
                 "remote_push_rsag_side",
+                "remote_push_full_mcast",
+                "remote_push_rsag_mcast",
             )
         ):
             from .pcie_oneshot import _MAX_BLOCKS
@@ -214,6 +216,8 @@ def _efficient_plain_grid(query, value):
         "remote_push_full",
         "remote_push_rsag",
         "remote_push_rsag_side",
+        "remote_push_full_mcast",
+        "remote_push_rsag_mcast",
     ):
         return True
     call = query.alternatives[name]["call"]
@@ -568,6 +572,12 @@ def oneshot_alternatives(query, runtime):
             if query.world_size == 9:
                 # The reduce-scatter whose results cross between the two sides once.
                 modes.append("remote_push_rsag_side")
+                from ._mcast_pex88096 import ONESHOT_SLOT_BYTES, mcast_enabled
+                if mcast_enabled(9):
+                    if (packs // 9 + 9) * 16 <= ONESHOT_SLOT_BYTES:
+                        modes.append("remote_push_rsag_mcast")
+                    if packs * 16 <= ONESHOT_SLOT_BYTES and packs <= 10752:
+                        modes.append("remote_push_full_mcast")
             if query.setup.get("joint_max_blocks", 0) > 0:
                 modes += list(JOINT_FAMILIES)
     elif query.world_size == 4:
@@ -590,6 +600,8 @@ def oneshot_alternatives(query, runtime):
             "remote_push_full",
             "remote_push_rsag",
             "remote_push_rsag_side",
+            "remote_push_full_mcast",
+            "remote_push_rsag_mcast",
         ):
             call.update(threads=256, blocks=16)
         if mode in JOINT_FAMILIES:

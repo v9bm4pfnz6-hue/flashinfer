@@ -157,26 +157,44 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         metadata["threads"] = int(call.get("threads", 256))
     if surface.endswith(("all_gather_pair", "all_gather_pair_kimi_topk")):
         from ._dcp_a2a_cute import gather_island_design, pair_push_enabled
+        from ._mcast_pex88096 import DCP_FLAG_OFFSET, mcast_enabled
 
         # Only present when on, so default (pull) queries keep their identity.
         if pair_push_enabled():
             metadata["pair_transport"] = "push"
-            if (surface.endswith("all_gather_pair_kimi_topk")
+            use_mcast = mcast_enabled(int(runtime.world_size))
+            if use_mcast and surface.endswith("all_gather_pair"):
+                first, second = (
+                    _call_value(call, "local_first"),
+                    _call_value(call, "local_second"),
+                )
+                pair_bytes = first.numel() * first.element_size() + second.numel() * second.element_size()
+                use_mcast = int(first.shape[0]) <= 64 and pair_bytes <= DCP_FLAG_OFFSET
+            if use_mcast:
+                metadata["gather_topology"] = "mcast"
+            elif (surface.endswith("all_gather_pair_kimi_topk")
                     and gather_island_design(int(runtime.world_size)) == "side-entry"):
                 metadata["gather_topology"] = "side-entry"
     if surface.endswith("all_gather_heads") and metadata.get(
         "gather_transport"
     ) == "barrier":
-        from ._dcp_a2a_cute import gather_acquire_enabled
+        from ._dcp_a2a_cute import gather_acquire_enabled, gather_island_design
+        from ._mcast_pex88096 import DCP_FLAG_OFFSET, mcast_enabled
 
         # Only present when on, so default gather queries keep their identity.
         if gather_acquire_enabled():
             metadata["gather_sync"] = "acquire"
-        from ._dcp_a2a_cute import gather_island_design
-
-        design = gather_island_design(int(runtime.world_size))
-        if design:
-            metadata["gather_topology"] = design if isinstance(design, str) else "island"
+        nbytes = value.numel() * value.element_size()
+        if (
+            mcast_enabled(int(runtime.world_size))
+            and nbytes <= DCP_FLAG_OFFSET
+            and effective_blocks <= 64
+        ):
+            metadata["gather_topology"] = "mcast"
+        else:
+            design = gather_island_design(int(runtime.world_size))
+            if design:
+                metadata["gather_topology"] = design if isinstance(design, str) else "island"
     if surface.endswith(("lse_reduce_scatter", "all_gather_heads")):
         out = call.get("out")
         heads = (
@@ -261,6 +279,7 @@ def compile_dcp_surface(query_payload, ordinal):
                     True,
                     call.get("pair_transport") == "push",
                     call.get("gather_topology") == "side-entry",
+                    call.get("gather_topology") == "mcast",
                 )
                 for slot in (False, True)
             }
@@ -273,6 +292,8 @@ def compile_dcp_surface(query_payload, ordinal):
                     slot,
                     False,
                     call.get("pair_transport") == "push",
+                    False,
+                    call.get("gather_topology") == "mcast",
                 )
                 for slot in (False, True)
             }

@@ -1496,16 +1496,19 @@ class _CuTeOneshotBackend:
         pointers: Sequence[int],
         *,
         offset: Optional[int] = None,
+        extra_pointers: Sequence[int] = (),
     ) -> int:
         if len(pointers) != state.world_size:
             raise ValueError("pointer table must match world size")
+        if len(pointers) + len(extra_pointers) > _MAX_RANKS:
+            raise ValueError("pointer table exceeds maximum entries")
         if offset is None:
             offset = _align_up(state.next_table_offset, _POINTER_TABLE_BYTES)
             state.next_table_offset = offset + _POINTER_TABLE_BYTES
         end = offset + _POINTER_TABLE_BYTES
         if end > state.rank_data.numel():
             raise RuntimeError("rank data buffer overflow")
-        values = [_pointer_as_i64(pointer) for pointer in pointers]
+        values = [_pointer_as_i64(pointer) for pointer in (*pointers, *extra_pointers)]
         values.extend([0] * (_MAX_RANKS - len(values)))
         destination = state.rank_data[offset:end].view(torch.int64)
         source = torch.tensor(values, dtype=torch.int64, device=state.rank_data.device)
@@ -1564,8 +1567,33 @@ class _CuTeOneshotBackend:
         state = self._state(handle)
         ptrs0 = tuple(int(pointer) for pointer in pointers0)
         ptrs1 = tuple(int(pointer) for pointer in pointers1)
-        table0 = self._write_table(state, ptrs0)
-        table1 = self._write_table(state, ptrs1)
+        extra0: tuple[int, ...] = ()
+        extra1: tuple[int, ...] = ()
+        if state.world_size == 9:
+            from ._mcast_pex88096 import (
+                ERN_REGION_OFFSET,
+                ERN_SLOT_BYTES,
+                ONESHOT_REGION_OFFSET,
+                ONESHOT_SLOT_BYTES,
+                active_mcast_context,
+            )
+
+            mcast = active_mcast_context()
+            if mcast is not None:
+                extra0 = (
+                    mcast.send_base + ONESHOT_REGION_OFFSET,
+                    mcast.recv_va + ONESHOT_REGION_OFFSET,
+                    mcast.send_base + ERN_REGION_OFFSET,
+                    mcast.recv_va + ERN_REGION_OFFSET,
+                )
+                extra1 = (
+                    mcast.send_base + ONESHOT_REGION_OFFSET + ONESHOT_SLOT_BYTES,
+                    mcast.recv_va + ONESHOT_REGION_OFFSET + ONESHOT_SLOT_BYTES,
+                    mcast.send_base + ERN_REGION_OFFSET + ERN_SLOT_BYTES,
+                    mcast.recv_va + ERN_REGION_OFFSET + ERN_SLOT_BYTES,
+                )
+        table0 = self._write_table(state, ptrs0, extra_pointers=extra0)
+        table1 = self._write_table(state, ptrs1, extra_pointers=extra1)
         state.eager_tables = (table0, table1)
         state.eager_ptrs = (ptrs0, ptrs1)
         state.eager_buffer_bytes = (
@@ -1974,7 +2002,13 @@ class _CuTeOneshotBackend:
             plain_region_packs = (
                 plan.payload_ready_region_packs
                 if transport
-                in ("remote_push_full", "remote_push_rsag", "remote_push_rsag_side")
+                in (
+                    "remote_push_full",
+                    "remote_push_rsag",
+                    "remote_push_rsag_side",
+                    "remote_push_full_mcast",
+                    "remote_push_rsag_mcast",
+                )
                 else plan.remote_push_region_packs
             )
             plain_capacity_packs = int(plan.eager_buffer_bytes or 0) // 16
@@ -2667,6 +2701,10 @@ class PCIeOneshotAllReduce:
         sentinel_supported = _payload_ready_supported(
             device=device_obj, exchange_group=exchange_group, world_size=world_size
         )
+        from ._mcast_pex88096 import get_or_create_mcast_context, mcast_enabled
+
+        if mcast_enabled(world_size):
+            get_or_create_mcast_context(exchange_group, device_obj)
 
         def prepare() -> tuple[CudaRTLibrary, object, int]:
             prepared_ipc = CudaRTLibrary()
@@ -3274,7 +3312,13 @@ class PCIeOneshotAllReduce:
                 (
                     call["payload_ready_region_packs"]
                     if call["transport"]
-                    in ("remote_push_full", "remote_push_rsag", "remote_push_rsag_side")
+                    in (
+                        "remote_push_full",
+                        "remote_push_rsag",
+                        "remote_push_rsag_side",
+                        "remote_push_full_mcast",
+                        "remote_push_rsag_mcast",
+                    )
                     else call["remote_push_region_packs"]
                 ),
                 int(state.eager_buffer_bytes or 0) // 16,
@@ -3852,6 +3896,10 @@ class PCIeOneshotAllReducePool:
                 exchange_group=self.exchange_group,
                 world_size=self.world_size,
             )
+            from ._mcast_pex88096 import get_or_create_mcast_context, mcast_enabled
+
+            if mcast_enabled(self.world_size):
+                get_or_create_mcast_context(self.exchange_group, self.device)
             self._eager_storage_shards = _eager_storage_shards(
                 self.world_size,
                 self._transport_policy,
