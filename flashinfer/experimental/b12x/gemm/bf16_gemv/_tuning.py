@@ -162,7 +162,7 @@ def _tc_split_k_candidates(query):
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
                 continue
-            if chunks % sk == 0 and 32 <= n_blocks * sk <= 1024:
+            if chunks % sk == 0 and 32 <= n_blocks * sk <= 384:
                 cands.append(sk)
     if not cands:
         cands.append(1)
@@ -265,9 +265,10 @@ def _parameters(query, device):
         predicates=(eligible,),
         # The prefill GEMM is raced only by the audit; it never came within 2%
         # of a winner on the shapes it was preferred for.  Likewise, for
-        # small-M decode shapes (M <= 16, N <= 4096) where single-launch
+        # small-M decode shapes (M <= 16, N <= 8192) where single-launch
         # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
-        # two-kernel split-K which is slower in cold DRAM across 93 layers.
+        # two-kernel split-K which is slower in cold DRAM across 93 layers
+        # (including Kimi K3.1 hidden_size=7168 latent_up/o_proj/shared_down).
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
         efficiency_predicates=(
             lambda choice: (
@@ -277,7 +278,7 @@ def _parameters(query, device):
                     choice["backend"] == "torch"
                     and _tc_eligible(query)
                     and query.max_rows <= 16
-                    and query.out_features <= 4096
+                    and query.out_features <= 8192
                 )
             ),
         ),
@@ -309,7 +310,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=16,
+    candidate_contract_version=17,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
