@@ -9546,7 +9546,12 @@ def _bind_exl3_roofline_from_views(
             )
         output_tensor = output[:m]
 
-    rot_flat = prepared.intermediate_rotations.reshape(-1)
+    rot_source = (
+        prepared.intermediate_rotations_packed
+        if prepared.intermediate_rotations_packed is not None
+        else prepared.intermediate_rotations
+    )
+    rot_flat = rot_source.reshape(-1)
     packed_rot = 1 if rot_flat.numel() != core_plan.weight_E * 3 * core_plan.n else 0
     buffers = Exl3RooflineBuffers(
         x_rot_f16=tensors["x_rot_f16"],

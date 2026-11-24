@@ -144,6 +144,7 @@ class TrellisWeightState:
     gate_suh: torch.Tensor | None = None
     up_suh: torch.Tensor | None = None
     intermediate_rotations: torch.Tensor | None = None
+    intermediate_rotations_packed: torch.Tensor | None = None
     intermediate_sign_table: torch.Tensor | None = None
     intermediate_sign_patterns: torch.Tensor | None = None
     down_svh: torch.Tensor | None = None
@@ -218,6 +219,10 @@ class PreparedW4A16MoeWeights:
     @property
     def intermediate_rotations(self) -> torch.Tensor | None:
         return None if self.trellis is None else self.trellis.intermediate_rotations
+
+    @property
+    def intermediate_rotations_packed(self) -> torch.Tensor | None:
+        return None if self.trellis is None else self.trellis.intermediate_rotations_packed
 
     @property
     def intermediate_sign_table(self) -> torch.Tensor | None:

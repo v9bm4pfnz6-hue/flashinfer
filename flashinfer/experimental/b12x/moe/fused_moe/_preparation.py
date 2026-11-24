@@ -128,7 +128,10 @@ def _quant_mode(experts: PreparedExperts, config: MoeDecodeConfig) -> str:
     return non_a16[0]
 
 
-def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
+def _control_snapshot(
+    a4_prefill: bool | None = None,
+    num_tokens: int | None = None,
+) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
     from . import _impl
     from b12x.moe._shared.kernels.w4a16.host import (
@@ -141,7 +144,7 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
         _w4a16_small_m_occupancy,
     )
     from b12x.moe._shared.kernels.exl3_roofline_launch import (
-        exl3_roofline_enabled,
+        exl3_roofline_enabled_for_tokens,
         exl3_roofline_prefill_mode,
     )
     from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
@@ -155,7 +158,7 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
     return FrozenMapping(
         {
-            "exl3_roofline": exl3_roofline_enabled(),
+            "exl3_roofline": exl3_roofline_enabled_for_tokens(num_tokens),
             "exl3_prefill_mode": exl3_roofline_prefill_mode(),
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
@@ -1471,7 +1474,7 @@ def plan(
         and type(invocation["a4_prefill"]) is not bool
     ):
         raise TypeError("a4_prefill must be a boolean or None")
-    controls = _control_snapshot(experts.plan.activation.a4_prefill)
+    controls = _control_snapshot(experts.plan.activation.a4_prefill, num_tokens=capacity.max_tokens)
     cutoff = min(experts.plan.activation.a16_max_tokens, capacity.max_tokens)
     counts = tuple(
         sorted(

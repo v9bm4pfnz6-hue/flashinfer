@@ -514,11 +514,12 @@ def _uniform_prepared(
         first_slot=0,
         slot_count=intermediate_size // 32,
     )
-    from b12x.moe._shared.kernels.exl3_roofline_launch import exl3_roofline_enabled
+    from b12x.moe._shared.kernels.exl3_roofline_launch import exl3_roofline_mode
     from .trellis_layout import intermediate_hadamard_sign_table
 
+    roofline_mode = exl3_roofline_mode()
     if (
-        exl3_roofline_enabled()
+        roofline_mode != "off"
         and config.codebook is TrellisCodebook.LUT_E4M3
         and bit == 2
         and activation == "situ"
@@ -577,6 +578,24 @@ def _uniform_prepared(
             device=gate_suh.device,
             allocate=allocate,
         )
+        if roofline_mode == "prefill":
+            full_rot = append_intermediate_signs(
+                intermediate.reshape(num_experts, -1),
+                sign_patterns,
+                extent=resolved_extent,
+                allocate=allocate,
+            )
+            return replace(
+                prepared,
+                trellis=replace(
+                    prepared.trellis,
+                    intermediate_hadamard=True,
+                    intermediate_rotations=full_rot,
+                    intermediate_rotations_packed=rot_scales,
+                    intermediate_sign_table=sign_table,
+                    intermediate_sign_patterns=patterns_store,
+                ),
+            )
         return replace(
             prepared,
             trellis=replace(

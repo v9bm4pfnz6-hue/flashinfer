@@ -56,10 +56,29 @@ _DECODE_MAX_M = 32
 _MXFP8_PREFILL_MIN_M = 513
 
 
-def exl3_roofline_enabled() -> bool:
-    """Whether the SM120 EXL3 2-bit roofline engine is enabled."""
+def exl3_roofline_mode() -> str:
+    """Return the SM120 EXL3 2-bit roofline dispatch mode: ``'off'``, ``'prefill'``, or ``'all'``."""
     raw = os.environ.get("B12X_EXL3_ROOFLINE", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    if raw in ("prefill", "prefill_only", "prefill-only"):
+        return "prefill"
+    return "all"
+
+
+def exl3_roofline_enabled() -> bool:
+    """Whether any SM120 EXL3 2-bit roofline engine path is enabled."""
+    return exl3_roofline_mode() != "off"
+
+
+def exl3_roofline_enabled_for_tokens(num_tokens: int | None = None) -> bool:
+    """Whether EXL3 roofline should handle a capacity of ``num_tokens`` tokens."""
+    mode = exl3_roofline_mode()
+    if mode == "off":
+        return False
+    if mode == "prefill":
+        return num_tokens is not None and int(num_tokens) > _DECODE_MAX_M
+    return True
 
 
 def exl3_roofline_prefill_mode() -> str:
