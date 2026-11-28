@@ -951,3 +951,117 @@ def test_fused_indexer_cooperative_pack_path_pads_absent_slots_across_launches()
             assert int((out_indices[row] == -1).sum()) == topk - live
             assert torch.isinf(out_values[row][out_indices[row] == -1]).all()
         assert int(merge_state.abs().sum()) == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for fused indexer"
+)
+@pytest.mark.parametrize(
+    ("name", "n_pages", "ctas_pg", "merge_threshold"),
+    [
+        ("single_cta_le_topk", 16, 1, 16384),
+        ("single_cta_gt_topk", 48, 1, 16384),
+        ("serial_overflow_ties", 240, 47, 16384),
+        ("coop_merge_ties", 450, 32, 0),
+    ],
+)
+def test_fused_paged_indexer_deterministic_tie_breaking(
+    name: str, n_pages: int, ctas_pg: int, merge_threshold: int
+) -> None:
+    """Exact score ties at the top-k cutoff must select smallest logical IDs deterministically."""
+    device = torch.device("cuda")
+    topk = 2048
+    sl_n = n_pages * _PS
+    q_bytes = torch.full((2, 32, 128), 0x38, dtype=torch.uint8, device=device)
+    weights = torch.ones((2, 32), dtype=torch.float32, device=device)
+    k_quant = torch.full((n_pages, _PS, 128), 0x38, dtype=torch.uint8, device=device)
+    ks_1d = torch.linspace(120.0, 140.0, sl_n, device=device)
+    if sl_n > topk:
+        pivot = ks_1d[sl_n - topk].item()
+        ks_1d[sl_n - topk - 50 : sl_n - topk + 50] = pivot
+    k_scales = ks_1d.view(n_pages, _PS).contiguous()
+    page_table = (
+        torch.arange(n_pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(2, -1)
+        .contiguous()
+    )
+    seqlens = torch.tensor([sl_n, sl_n - 17], dtype=torch.int32, device=device)
+
+    def _expected(length: int) -> list[int]:
+        s_cpu = ks_1d[:length].cpu().tolist()
+        pairs = [(-s, idx) for idx, s in enumerate(s_cpu)]
+        pairs.sort()
+        return sorted(idx for _, idx in pairs[: min(topk, length)])
+
+    ref0 = _expected(sl_n)
+    ref1 = _expected(sl_n - 17)
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    pack_capacity, state_words = fused_indexer_scratch_capacity(2, topk, num_sms)
+    pack_values = torch.empty(pack_capacity, dtype=torch.float32, device=device)
+    pack_indices = torch.empty(pack_capacity, dtype=torch.int32, device=device)
+    merge_state = torch.zeros(state_words, dtype=torch.int32, device=device)
+    out_indices = torch.empty((2, topk), dtype=torch.int32, device=device)
+    out_values = torch.empty((2, topk), dtype=torch.float32, device=device)
+    for _ in range(10):
+        idx, _ = run_fused_paged_indexer(
+            q_bytes=q_bytes,
+            weights=weights,
+            k_quant_bytes=k_quant,
+            k_scales=k_scales,
+            real_page_table=page_table,
+            seqlens=seqlens,
+            num_heads=32,
+            topk=topk,
+            out_indices=out_indices,
+            out_values=out_values,
+            pack_values=pack_values,
+            pack_indices=pack_indices,
+            merge_state=merge_state,
+            merge_state_preinitialized=True,
+            ctas_per_group=ctas_pg,
+            merge_threshold=merge_threshold,
+        )
+        torch.cuda.synchronize(device)
+        assert sorted(x for x in idx[0].cpu().tolist() if x >= 0) == ref0
+        assert sorted(x for x in idx[1].cpu().tolist() if x >= 0) == ref1
+        if ctas_pg > 1:
+            assert int(merge_state.abs().sum()) == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for tiled top-k"
+)
+@pytest.mark.parametrize("clustered", [True, False])
+def test_row_topk_gather_table_deterministic_min_global_id_ties(
+    clustered: bool,
+) -> None:
+    """run_row_topk with output_gather_table breaks ties by smallest global ID across permutations."""
+    from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
+
+    device = torch.device("cuda")
+    width, topk = 18432, 2048
+    scores = (
+        torch.linspace(125.0, 138.0, width, device=device)
+        if clustered
+        else torch.linspace(-50.0, 200.0, width, device=device)
+    )
+    pivot = scores[width - topk].item()
+    scores[width - topk - 20 : width - topk + 20] = pivot
+    gids = torch.arange(width, dtype=torch.int32, device=device) * 3 + 7
+    pairs = [(-s, i) for s, i in zip(scores.cpu().tolist(), gids.cpu().tolist())]
+    pairs.sort()
+    expected = sorted(i for _, i in pairs[:topk])
+
+    gen = torch.Generator(device=device).manual_seed(17)
+    lengths = torch.tensor([width], dtype=torch.int32, device=device)
+    for _ in range(10):
+        perm = torch.randperm(width, generator=gen, device=device)
+        _, out_i = run_row_topk(
+            row_logits=scores[perm].unsqueeze(0).contiguous(),
+            lengths=lengths,
+            topk=topk,
+            output_gather_table=gids[perm].unsqueeze(0).contiguous(),
+        )
+        torch.cuda.synchronize(device)
+        assert sorted(out_i[0].cpu().tolist()) == expected

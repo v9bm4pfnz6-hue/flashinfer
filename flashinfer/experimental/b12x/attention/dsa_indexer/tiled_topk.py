@@ -36,7 +36,12 @@ from b12x._lib.intrinsics.atomics import (
     red_add_shared_i32,
     st_shared_i32,
 )
-from b12x._lib.intrinsics.memory import shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_cg_f32,
+    ld_global_cg_i32,
+    shared_ptr_to_u32,
+)
 from b12x._lib.utils.device import current_cuda_stream
 
 _THREADS_PER_CTA = 1024
@@ -284,6 +289,7 @@ def _fallback_load_value(
     block_k: cutlass.Constexpr[int],
     is_tiled: cutlass.Constexpr[bool],
     is_first: cutlass.Constexpr[bool],
+    global_cg: cutlass.Constexpr[bool] = False,
 ) -> Float32:
     """Load a candidate value for the exact overflow fallback.
 
@@ -295,7 +301,10 @@ def _fallback_load_value(
     """
     value = Float32(0.0)
     if cutlass.const_expr(flat):
-        value = Float32(flat_values[idx])
+        if cutlass.const_expr(global_cg):
+            value = ld_global_cg_f32(get_ptr_as_int64(flat_values, idx))
+        else:
+            value = Float32(flat_values[idx])
     else:
         value = _load_value_virtual(
             input_tensor,
@@ -311,6 +320,54 @@ def _fallback_load_value(
             is_first,
         )
     return value
+
+
+@cute.jit
+def _fallback_load_inv_tie_key(
+    flat: cutlass.Constexpr[bool],
+    idx: Int32,
+    flat_gindex,
+    carry_indices,
+    output_page_table,
+    output_page_table_row_stride: Int32,
+    row_start: Int32,
+    output_index_offset: Int32,
+    carry_base: Int32,
+    chunk_len: Int32,
+    row_idx: Int32,
+    page_size: Int32,
+    is_first: cutlass.Constexpr[bool],
+    output_physical_slots: cutlass.Constexpr[bool],
+    global_cg: cutlass.Constexpr[bool] = False,
+) -> Uint32:
+    """Return inverted 32-bit tie-break key (~gidx) preferring smallest valid ID.
+
+    Valid non-negative IDs 0 < 1 < ... < 2^31-1 map strictly descending to
+    0xFFFFFFFF > 0xFFFFFFFE > ... > 0x80000000, while sentinel -1 (0xFFFFFFFF)
+    maps to 0x00000000 so padding never displaces a valid candidate.
+    """
+    gidx = Int32(0)
+    if cutlass.const_expr(flat):
+        if cutlass.const_expr(global_cg):
+            gidx = ld_global_cg_i32(get_ptr_as_int64(flat_gindex, idx))
+        else:
+            gidx = Int32(flat_gindex[idx])
+    else:
+        gidx = _emit_global_index_virtual(
+            carry_indices,
+            output_page_table,
+            output_page_table_row_stride,
+            row_start,
+            output_index_offset,
+            carry_base,
+            chunk_len,
+            idx,
+            row_idx,
+            page_size,
+            is_first,
+            output_physical_slots,
+        )
+    return Uint32(0xFFFFFFFF) ^ Uint32(gidx)
 
 
 @cute.jit
@@ -340,6 +397,15 @@ def _exact_overflow_fallback(
     is_tiled: cutlass.Constexpr[bool],
     is_first: cutlass.Constexpr[bool],
     threads: cutlass.Constexpr[int] = 1024,
+    flat_gindex=None,
+    carry_indices=None,
+    output_page_table=None,
+    output_page_table_row_stride: Int32 = Int32(0),
+    output_index_offset: Int32 = Int32(0),
+    row_idx: Int32 = Int32(0),
+    page_size: Int32 = Int32(1),
+    output_physical_slots: cutlass.Constexpr[bool] = False,
+    global_cg: cutlass.Constexpr[bool] = False,
 ):
     """Exact overflow fallback shared by the tiled and fused radix kernels.
 
@@ -352,11 +418,13 @@ def _exact_overflow_fallback(
     (re-scans n_total per round on one CTA) but only taken on the rare clustered
     case; it overwrites s_out[0:topk_static]. All CTA threads must call this.
     Scalars: ni0=prefix, thr=remaining_k, ni1=bucket, lr=next remaining_k,
-    ctr=output counter.
+    ctr=output counter. Exact score ties at the pivot are broken deterministically
+    by smallest canonical index (zero overhead when no boundary tie occurs).
     """
     if tx == Int32(0):
         _smem_st(ni0, Int32(0), Int32(0))
         _smem_st(thr, Int32(0), topk_static)
+        s_hist1[Int32(256)] = Int32(0)
     cute.arch.sync_threads()
     for ex_round in cutlass.range_constexpr(4):
         ex_shift = Uint32(24 - ex_round * 8)
@@ -382,6 +450,7 @@ def _exact_overflow_fallback(
                     block_k,
                     is_tiled,
                     is_first,
+                    global_cg,
                 )
             )
             if cutlass.const_expr(ex_round == 0):
@@ -420,6 +489,8 @@ def _exact_overflow_fallback(
             if (ex_cge >= ex_remaining) & (ex_cgt < ex_remaining):
                 _smem_st(ni1, Int32(0), Int32(tx))
                 _smem_st(lr, Int32(0), ex_remaining - ex_cgt)
+                if cutlass.const_expr(ex_round == 3):
+                    s_hist1[Int32(256)] = ex_cge - ex_cgt
         cute.arch.sync_threads()
         if tx == Int32(0):
             ex_bucket = Uint32(_smem_ld(ni1, Int32(0)))
@@ -427,6 +498,7 @@ def _exact_overflow_fallback(
             _smem_st(thr, Int32(0), _smem_ld(lr, Int32(0)))
         cute.arch.sync_threads()
     ex_pivot = Uint32(_smem_ld(ni0, Int32(0)))
+    ex_tie_count = Int32(s_hist1[Int32(256)])
     if tx == Int32(0):
         _smem_st(ctr, Int32(0), Int32(0))
     cute.arch.sync_threads()
@@ -447,6 +519,7 @@ def _exact_overflow_fallback(
                 block_k,
                 is_tiled,
                 is_first,
+                global_cg,
             )
         )
         if ex_key > ex_pivot:
@@ -455,30 +528,222 @@ def _exact_overflow_fallback(
                 s_out[ex_pos] = idx_base
         idx_base += Int32(threads)
     cute.arch.sync_threads()
-    idx_base = Int32(tx)
-    while idx_base < n_total:
-        ex_key = _convert_to_uint32(
-            _fallback_load_value(
-                flat,
-                idx_base,
-                flat_values,
-                input_tensor,
-                carry_values,
-                row_base,
-                row_start,
-                carry_base,
-                chunk_len,
-                block_q,
-                block_k,
-                is_tiled,
-                is_first,
-            )
-        )
-        if ex_key == ex_pivot:
-            ex_pos = _smem_xadd(ctr, Int32(0), Int32(1))
-            if ex_pos < topk_static:
-                s_out[ex_pos] = idx_base
-        idx_base += Int32(threads)
+    ex_need = topk_static - Int32(_smem_ld(ctr, Int32(0)))
+    if ex_need > Int32(0):
+        if ex_tie_count <= ex_need:
+            idx_base = Int32(tx)
+            while idx_base < n_total:
+                ex_key = _convert_to_uint32(
+                    _fallback_load_value(
+                        flat,
+                        idx_base,
+                        flat_values,
+                        input_tensor,
+                        carry_values,
+                        row_base,
+                        row_start,
+                        carry_base,
+                        chunk_len,
+                        block_q,
+                        block_k,
+                        is_tiled,
+                        is_first,
+                        global_cg,
+                    )
+                )
+                if ex_key == ex_pivot:
+                    ex_pos = _smem_xadd(ctr, Int32(0), Int32(1))
+                    if ex_pos < topk_static:
+                        s_out[ex_pos] = idx_base
+                idx_base += Int32(threads)
+        else:
+            # Deterministic canonical tie-break: select ex_need tied entries
+            # with smallest canonical index (largest inv_tie = ~gidx).
+            if tx == Int32(0):
+                _smem_st(ni0, Int32(0), Int32(0))
+                _smem_st(thr, Int32(0), ex_need)
+            cute.arch.sync_threads()
+            for tie_round in cutlass.range_constexpr(4):
+                t_shift = Uint32(24 - tie_round * 8)
+                t_prefix = Uint32(_smem_ld(ni0, Int32(0)))
+                t_rem = Int32(_smem_ld(thr, Int32(0)))
+                if tx < Int32(256):
+                    s_hist0[tx] = Int32(0)
+                cute.arch.sync_threads()
+                idx_base = Int32(tx)
+                while idx_base < n_total:
+                    ex_key = _convert_to_uint32(
+                        _fallback_load_value(
+                            flat,
+                            idx_base,
+                            flat_values,
+                            input_tensor,
+                            carry_values,
+                            row_base,
+                            row_start,
+                            carry_base,
+                            chunk_len,
+                            block_q,
+                            block_k,
+                            is_tiled,
+                            is_first,
+                            global_cg,
+                        )
+                    )
+                    if ex_key == ex_pivot:
+                        inv_tie = _fallback_load_inv_tie_key(
+                            flat,
+                            idx_base,
+                            flat_gindex,
+                            carry_indices,
+                            output_page_table,
+                            output_page_table_row_stride,
+                            row_start,
+                            output_index_offset,
+                            carry_base,
+                            chunk_len,
+                            row_idx,
+                            page_size,
+                            is_first,
+                            output_physical_slots,
+                            global_cg,
+                        )
+                        if cutlass.const_expr(tie_round == 0):
+                            _smem_red_add(
+                                h0,
+                                Int32((inv_tie >> t_shift) & Uint32(0xFF)),
+                                Int32(1),
+                            )
+                        else:
+                            t_mask = Uint32(0xFFFFFFFF) << Uint32(32 - tie_round * 8)
+                            if (inv_tie & t_mask) == t_prefix:
+                                _smem_red_add(
+                                    h0,
+                                    Int32((inv_tie >> t_shift) & Uint32(0xFF)),
+                                    Int32(1),
+                                )
+                    idx_base += Int32(threads)
+                cute.arch.sync_threads()
+                for t_stage in cutlass.range_constexpr(8):
+                    t_j = Int32(1 << t_stage)
+                    if tx < Int32(256):
+                        if (t_stage & 1) == 0:
+                            t_v = Int32(s_hist0[tx])
+                            if tx < Int32(256) - t_j:
+                                t_v = t_v + Int32(s_hist0[tx + t_j])
+                            s_hist1[tx] = t_v
+                        else:
+                            t_v = Int32(s_hist1[tx])
+                            if tx < Int32(256) - t_j:
+                                t_v = t_v + Int32(s_hist1[tx + t_j])
+                            s_hist0[tx] = t_v
+                    cute.arch.sync_threads()
+                if tx == Int32(0):
+                    _smem_st(ni1, Int32(0), Int32(0))
+                    _smem_st(lr, Int32(0), t_rem)
+                cute.arch.sync_threads()
+                if tx < Int32(256):
+                    t_cge = Int32(s_hist0[tx])
+                    t_cgt = Int32(0)
+                    if tx + Int32(1) < Int32(256):
+                        t_cgt = Int32(s_hist0[tx + Int32(1)])
+                    if (t_cge >= t_rem) & (t_cgt < t_rem):
+                        _smem_st(ni1, Int32(0), Int32(tx))
+                        _smem_st(lr, Int32(0), t_rem - t_cgt)
+                cute.arch.sync_threads()
+                if tx == Int32(0):
+                    t_bucket = Uint32(_smem_ld(ni1, Int32(0)))
+                    _smem_st(ni0, Int32(0), Int32(t_prefix | (t_bucket << t_shift)))
+                    _smem_st(thr, Int32(0), _smem_ld(lr, Int32(0)))
+                cute.arch.sync_threads()
+            tie_inv_pivot = Uint32(_smem_ld(ni0, Int32(0)))
+            idx_base = Int32(tx)
+            while idx_base < n_total:
+                ex_key = _convert_to_uint32(
+                    _fallback_load_value(
+                        flat,
+                        idx_base,
+                        flat_values,
+                        input_tensor,
+                        carry_values,
+                        row_base,
+                        row_start,
+                        carry_base,
+                        chunk_len,
+                        block_q,
+                        block_k,
+                        is_tiled,
+                        is_first,
+                        global_cg,
+                    )
+                )
+                if ex_key == ex_pivot:
+                    inv_tie = _fallback_load_inv_tie_key(
+                        flat,
+                        idx_base,
+                        flat_gindex,
+                        carry_indices,
+                        output_page_table,
+                        output_page_table_row_stride,
+                        row_start,
+                        output_index_offset,
+                        carry_base,
+                        chunk_len,
+                        row_idx,
+                        page_size,
+                        is_first,
+                        output_physical_slots,
+                        global_cg,
+                    )
+                    if inv_tie > tie_inv_pivot:
+                        ex_pos = _smem_xadd(ctr, Int32(0), Int32(1))
+                        if ex_pos < topk_static:
+                            s_out[ex_pos] = idx_base
+                idx_base += Int32(threads)
+            cute.arch.sync_threads()
+            idx_base = Int32(tx)
+            while idx_base < n_total:
+                ex_key = _convert_to_uint32(
+                    _fallback_load_value(
+                        flat,
+                        idx_base,
+                        flat_values,
+                        input_tensor,
+                        carry_values,
+                        row_base,
+                        row_start,
+                        carry_base,
+                        chunk_len,
+                        block_q,
+                        block_k,
+                        is_tiled,
+                        is_first,
+                        global_cg,
+                    )
+                )
+                if ex_key == ex_pivot:
+                    inv_tie = _fallback_load_inv_tie_key(
+                        flat,
+                        idx_base,
+                        flat_gindex,
+                        carry_indices,
+                        output_page_table,
+                        output_page_table_row_stride,
+                        row_start,
+                        output_index_offset,
+                        carry_base,
+                        chunk_len,
+                        row_idx,
+                        page_size,
+                        is_first,
+                        output_physical_slots,
+                        global_cg,
+                    )
+                    if inv_tie == tie_inv_pivot:
+                        ex_pos = _smem_xadd(ctr, Int32(0), Int32(1))
+                        if ex_pos < topk_static:
+                            s_out[ex_pos] = idx_base
+                idx_base += Int32(threads)
     cute.arch.sync_threads()
 
 
@@ -1083,11 +1348,18 @@ class DSATiledTopkKernel:
                                     else:
                                         _smem_st(ni1, Int32(0), Int32(0))
                                     _smem_st(lr, Int32(0), topk - val_tx1)
+                                    if cutlass.const_expr(round_idx == 3):
+                                        s_hist1[Int32(256)] = val_tx - val_tx1
 
                         cute.arch.sync_threads()
 
                         sub_threshold = _smem_ld(thr, Int32(0))
                         topk = topk - Int32(s_hist0[sub_threshold + Int32(1)])
+                        r3_tie_count = Int32(0)
+                        r3_need = Int32(0)
+                        if cutlass.const_expr(round_idx == 3):
+                            r3_tie_count = Int32(s_hist1[Int32(256)])
+                            r3_need = Int32(_smem_ld(lr, Int32(0)))
 
                         # Quick exit
                         if topk == Int32(0):
@@ -1158,11 +1430,20 @@ class DSATiledTopkKernel:
                                 else:
                                     if Int32(bin) == sub_threshold:
                                         if cutlass.const_expr(round_idx == 3):
-                                            old_rem = _smem_xadd(
-                                                lr, Int32(0), Int32(-1)
-                                            )
-                                            if old_rem > Int32(0):
-                                                s_out[topk_static - old_rem] = c_idx
+                                            if r3_tie_count <= r3_need:
+                                                old_rem = _smem_xadd(
+                                                    lr, Int32(0), Int32(-1)
+                                                )
+                                                if old_rem > Int32(0):
+                                                    s_out[topk_static - old_rem] = c_idx
+                                            else:
+                                                t_pos = _smem_xadd(
+                                                    ni0, Int32(0), Int32(1)
+                                                )
+                                                if t_pos < Int32(
+                                                    smem_candidate_capacity
+                                                ):
+                                                    s_cand0[t_pos] = c_idx
                                         else:
                                             cand_pos = (
                                                 _smem_xadd(ni0, Int32(0), Int32(1))
@@ -1187,6 +1468,168 @@ class DSATiledTopkKernel:
                                 i = i + Int32(_THREADS_PER_CTA)
 
                             cute.arch.sync_threads()
+
+                            if cutlass.const_expr(round_idx == 3):
+                                if r3_tie_count > r3_need:
+                                    n_ties = Int32(_smem_ld(ni0, Int32(0)))
+                                    if n_ties > Int32(smem_candidate_capacity):
+                                        n_ties = Int32(smem_candidate_capacity)
+                                    if tx == Int32(0):
+                                        _smem_st(ni1, Int32(0), Int32(0))
+                                        _smem_st(thr, Int32(0), r3_need)
+                                    cute.arch.sync_threads()
+                                    for t_round in cutlass.range_constexpr(4):
+                                        t_shift = Uint32(24 - t_round * 8)
+                                        t_prefix = Uint32(_smem_ld(ni1, Int32(0)))
+                                        t_rem = Int32(_smem_ld(thr, Int32(0)))
+                                        if tx < Int32(256):
+                                            s_hist0[tx] = Int32(0)
+                                        cute.arch.sync_threads()
+                                        j_tie = Int32(tx)
+                                        while j_tie < n_ties:
+                                            tc_idx = Int32(s_cand0[j_tie])
+                                            inv_tie = _fallback_load_inv_tie_key(
+                                                False,
+                                                tc_idx,
+                                                carry_indices,
+                                                carry_indices,
+                                                output_page_table,
+                                                output_page_table_row_stride,
+                                                row_start,
+                                                output_index_offset,
+                                                out_base,
+                                                length,
+                                                data_bid,
+                                                output_page_size,
+                                                self.is_first,
+                                                self.output_physical_slots,
+                                                False,
+                                            )
+                                            if cutlass.const_expr(t_round == 0):
+                                                _smem_red_add(
+                                                    h0,
+                                                    Int32(
+                                                        (inv_tie >> t_shift)
+                                                        & Uint32(0xFF)
+                                                    ),
+                                                    Int32(1),
+                                                )
+                                            else:
+                                                t_mask = Uint32(0xFFFFFFFF) << Uint32(
+                                                    32 - t_round * 8
+                                                )
+                                                if (inv_tie & t_mask) == t_prefix:
+                                                    _smem_red_add(
+                                                        h0,
+                                                        Int32(
+                                                            (inv_tie >> t_shift)
+                                                            & Uint32(0xFF)
+                                                        ),
+                                                        Int32(1),
+                                                    )
+                                            j_tie = j_tie + Int32(_THREADS_PER_CTA)
+                                        cute.arch.sync_threads()
+                                        for t_stage in cutlass.range_constexpr(8):
+                                            t_j = Int32(1 << t_stage)
+                                            if tx < Int32(256):
+                                                if (t_stage & 1) == 0:
+                                                    t_v = Int32(s_hist0[tx])
+                                                    if tx < Int32(256) - t_j:
+                                                        t_v = t_v + Int32(
+                                                            s_hist0[tx + t_j]
+                                                        )
+                                                    s_hist1[tx] = t_v
+                                                else:
+                                                    t_v = Int32(s_hist1[tx])
+                                                    if tx < Int32(256) - t_j:
+                                                        t_v = t_v + Int32(
+                                                            s_hist1[tx + t_j]
+                                                        )
+                                                    s_hist0[tx] = t_v
+                                            cute.arch.sync_threads()
+                                        if tx == Int32(0):
+                                            s_hist1[Int32(257)] = Int32(0)
+                                            s_hist1[Int32(258)] = t_rem
+                                        cute.arch.sync_threads()
+                                        if tx < Int32(256):
+                                            t_cge = Int32(s_hist0[tx])
+                                            t_cgt = Int32(0)
+                                            if tx + Int32(1) < Int32(256):
+                                                t_cgt = Int32(s_hist0[tx + Int32(1)])
+                                            if (t_cge >= t_rem) & (t_cgt < t_rem):
+                                                s_hist1[Int32(257)] = Int32(tx)
+                                                s_hist1[Int32(258)] = t_rem - t_cgt
+                                        cute.arch.sync_threads()
+                                        if tx == Int32(0):
+                                            t_bkt = Uint32(s_hist1[Int32(257)])
+                                            _smem_st(
+                                                ni1,
+                                                Int32(0),
+                                                Int32(t_prefix | (t_bkt << t_shift)),
+                                            )
+                                            _smem_st(
+                                                thr,
+                                                Int32(0),
+                                                Int32(s_hist1[Int32(258)]),
+                                            )
+                                        cute.arch.sync_threads()
+                                    tie_inv_pivot = Uint32(_smem_ld(ni1, Int32(0)))
+                                    j_tie = Int32(tx)
+                                    while j_tie < n_ties:
+                                        tc_idx = Int32(s_cand0[j_tie])
+                                        inv_tie = _fallback_load_inv_tie_key(
+                                            False,
+                                            tc_idx,
+                                            carry_indices,
+                                            carry_indices,
+                                            output_page_table,
+                                            output_page_table_row_stride,
+                                            row_start,
+                                            output_index_offset,
+                                            out_base,
+                                            length,
+                                            data_bid,
+                                            output_page_size,
+                                            self.is_first,
+                                            self.output_physical_slots,
+                                            False,
+                                        )
+                                        if inv_tie > tie_inv_pivot:
+                                            old_rem = _smem_xadd(
+                                                lr, Int32(0), Int32(-1)
+                                            )
+                                            if old_rem > Int32(0):
+                                                s_out[topk_static - old_rem] = tc_idx
+                                        j_tie = j_tie + Int32(_THREADS_PER_CTA)
+                                    cute.arch.sync_threads()
+                                    j_tie = Int32(tx)
+                                    while j_tie < n_ties:
+                                        tc_idx = Int32(s_cand0[j_tie])
+                                        inv_tie = _fallback_load_inv_tie_key(
+                                            False,
+                                            tc_idx,
+                                            carry_indices,
+                                            carry_indices,
+                                            output_page_table,
+                                            output_page_table_row_stride,
+                                            row_start,
+                                            output_index_offset,
+                                            out_base,
+                                            length,
+                                            data_bid,
+                                            output_page_size,
+                                            self.is_first,
+                                            self.output_physical_slots,
+                                            False,
+                                        )
+                                        if inv_tie == tie_inv_pivot:
+                                            old_rem = _smem_xadd(
+                                                lr, Int32(0), Int32(-1)
+                                            )
+                                            if old_rem > Int32(0):
+                                                s_out[topk_static - old_rem] = tc_idx
+                                        j_tie = j_tie + Int32(_THREADS_PER_CTA)
+                                    cute.arch.sync_threads()
 
                 # Exact overflow fallback: the buffered refine above dropped
                 # winners when more candidates than the buffer shared the coarse
@@ -1226,6 +1669,15 @@ class DSATiledTopkKernel:
                         block_k=self.block_k,
                         is_tiled=self.is_tiled,
                         is_first=self.is_first,
+                        flat_gindex=carry_indices,
+                        carry_indices=carry_indices,
+                        output_page_table=output_page_table,
+                        output_page_table_row_stride=output_page_table_row_stride,
+                        output_index_offset=output_index_offset,
+                        row_idx=data_bid,
+                        page_size=output_page_size,
+                        output_physical_slots=self.output_physical_slots,
+                        global_cg=False,
                     )
 
             cute.arch.sync_threads()
@@ -1647,7 +2099,7 @@ def run_tiled_topk(
             "output_page_table", output_page_table_key_tensor, dynamic=True
         ),
         (
-            "tiled_topk_v30_initialized_overflow_output",
+            "tiled_topk_v31_det_ties",
             topk,
             block_q,
             block_k,
@@ -1862,7 +2314,7 @@ def run_row_topk(
             "output_gather_table", output_gather_table_for_kernel, dynamic=True
         ),
         (
-            "row_topk_v10_initialized_overflow_output",
+            "row_topk_v11_det_ties",
             topk,
             output_gather_table is not None,
             smem_candidate_capacity,
